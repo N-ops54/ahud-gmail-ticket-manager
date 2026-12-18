@@ -1,0 +1,164 @@
+{
+  "categories": [
+    {
+      "key": "release_enhancement",
+      "name": "New Releases / Enhancements",
+      "keywords": [
+        "new release",
+        "enhancement",
+        "feature request",
+        "release deployed",
+        "go live"
+      ],
+      "resolution_mode": "reply_auto",
+      "resolution_phrases": [
+        "deployed successfully",
+        "released successfully",
+        "completed and deployed",
+        "issue is resolved",
+        "change is live"
+      ],
+      "enabled": true
+    },
+    {
+      "key": "tariff_update",
+      "name": "Tariff Updates",
+      "keywords": [
+        "tariff",
+        "rate revision",
+        "tariff update",
+        "price update"
+      ],
+      "resolution_mode": "manual",
+      "resolution_phrases": [],
+      "enabled": true
+    },
+    {
+      "key": "redmine",
+      "name": "Redmine",
+      "keywords": [
+        "redmine",
+        "redmine ticket",
+        "redmine id"
+      ],
+      "resolution_mode": "manual",
+      "resolution_phrases": [],
+      "enabled": true
+    },
+    {
+      "key": "user_validation",
+      "name": "User Validation",
+      "keywords": [
+        "user validation",
+        "validate user",
+        "user access validation"
+      ],
+      "resolution_mode": "manual",
+      "resolution_phrases": [],
+      "enabled": true
+    },
+    {
+      "key": "patient_portal",
+      "name": "Patient Portal",
+      "keywords": [
+        "patient portal",
+        "portal login",
+        "patient app"
+      ],
+      "resolution_mode": "manual",
+      "resolution_phrases": [],
+      "enabled": true
+    },
+    {
+      "key": "issue",
+      "name": "Open Issues",
+      "keywords": [
+        "issue",
+        "error",
+        "not working",
+        "failed",
+        "bug"
+      ],
+      "resolution_mode": "manual",
+      "resolution_phrases": [],
+      "enabled": true
+    },
+    {
+      "key": "summary_revoke",
+      "name": "Summary / Revoke",
+      "keywords": [
+        "summary",
+        "revoke",
+        "revoke access",
+        "summary report"
+      ],
+      "resolution_mode": "reply_auto",
+      "resolution_phrases": [
+        "revoked successfully",
+        "summary shared successfully",
+        "completed successfully",
+        "request has been completed"
+      ],
+      "enabled": true
+    },
+    {
+      "key": "new_id_assignment",
+      "name": "New ID Assignment",
+      "keywords": [
+        "new id",
+        "id creation",
+        "create id",
+        "new user id"
+      ],
+      "resolution_mode": "manual",
+      "resolution_phrases": [],
+      "enabled": true
+    },
+    {
+      "key": "bad_mapping",
+      "name": "Bad Mapping",
+      "keywords": [
+        "bad mapping",
+        "incorrect mapping",
+        "wrong mapping",
+        "mapping issue"
+      ],
+      "resolution_mode": "manual",
+      "resolution_phrases": [],
+      "enabled": true
+    },
+    {
+      "key": "information",
+      "name": "Information",
+      "keywords": [],
+      "resolution_mode": "none",
+      "resolution_phrases": [],
+      "enabled": true
+    },
+    {
+      "key": "support_call",
+      "name": "Support Calls",
+      "keywords": [
+        "support call",
+        "support calls #",
+        "call reference"
+      ],
+      "resolution_mode": "manual",
+      "resolution_phrases": [],
+      "enabled": true
+    },
+    {
+      "key": "other",
+      "name": "Other / Unclassified",
+      "keywords": [],
+      "resolution_mode": "manual",
+      "resolution_phrases": [],
+      "enabled": true
+    }
+  ],
+  "classification": {
+    "strategy": "keyword_rules_first",
+    "ai_fallback_enabled": false,
+    "ai_fallback_note": "Optional AI fallback can be added after rule confidence is evaluated. Keep disabled until an approved provider/model and data policy are configured."
+  }
+}

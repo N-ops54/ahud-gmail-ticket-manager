@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>AHUD · Talent-like Ticket Desk</title>
+    <link rel="stylesheet" href="/static/styles.css">
+</head>
+
+<body>
+    <main class="shell">
+        <header class="top">
+            <div><span class="eyebrow">AHUD · OPERATIONS</span>
+                <h1>Ticket intelligence,<br><span>without inbox noise.</span></h1>
+            </div>
+            <div class="topright"><span class="pill">Gmail connected via API</span><button id="syncBtn">Sync inbox
+                    ↗</button></div>
+        </header>
+        <section class="grid">
+            <article class="hero card">
+                <div class="micro">● EMAIL OPERATIONS · LIVE QUEUE</div>
+                <h2>Every email,<br><span>accounted for.</span></h2>
+                <p>Fresh conversations become tickets. Replies stay attached to their original thread.</p>
+            </article>
+            <article class="card score">
+                <div class="cardhead">Open tickets <span>01 / QUEUE</span></div><strong id="openCount">—</strong>
+                <div class="sub">Needs attention</div>
+                <div class="ring">●</div>
+            </article>
+            <article class="card shortlist">
+                <div class="cardhead">Team coverage <span>ASSIGNEES</span></div>
+                <div id="teamDots" class="avatars"><i>AR</i><i>NW</i><i>DK</i><b>+ team</b></div>
+                <p>Category-based round robin</p>
+            </article>
+            <article class="card pipeline">
+                <div class="cardhead">Ticket pipeline <span id="totalLabel">— total</span></div>
+                <div class="bar"><i id="openBar"></i><i id="resolvedBar"></i></div>
+                <div class="stats">
+                    <div><b id="totalCount">—</b><small>Total tickets</small></div>
+                    <div><b id="resolvedCount">—</b><small>Resolved</small></div>
+                    <div><b id="rate">—%</b><small>Resolution rate</small></div>
+                </div>
+            </article>
+            <article class="card acceptance">
+                <div class="cardhead">Resolution policy <span>RULE ENGINE</span></div><strong>2
+                    <small>modes</small></strong>
+                <p><span class="dot lime"></span> Reply-based auto close<br><span class="dot dark"></span> Manual close
+                    by employee</p><small>Only approved categories auto-resolve.</small>
+            </article>
+            <article class="card activity">
+                <div class="cardhead">Latest activity <span>TICKETS</span></div>
+                <div id="latest"></div>
+            </article>
+            <article class="card offer">
+                <div class="micro">● ASSIGNMENT LOGIC</div>
+                <h3>Right ticket.<br>Right owner.</h3>
+                <p>Round robin by category, with admin override and audited transfer requests.</p>
+            </article>
+            <article class="card coverage">
+                <div class="cardhead">Category mix <span>INCOMING</span></div>
+                <div id="categories" class="categorylist"></div>
+            </article>
+        </section>
+        <section class="tickets card">
+            <div class="tickethead">
+                <div><span class="eyebrow">WORKSPACE</span>
+                    <h2>Ticket queue</h2>
+                </div>
+                <div class="filters"><input id="search" placeholder="Search subject"><select id="status">
+                        <option value="all">All statuses</option>
+                        <option value="open">Open</option>
+                        <option value="resolved">Resolved</option>
+                        <option value="informational">Information</option>
+                    </select></div>
+            </div>
+            <div class="tablewrap">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>EMAIL / THREAD</th>
+                            <th>CATEGORY</th>
+                            <th>ASSIGNED TO</th>
+                            <th>RECEIVED</th>
+                            <th>STATUS</th>
+                            <th>ACTION</th>
+                        </tr>
+                    </thead>
+                    <tbody id="ticketRows">
+                        <tr>
+                            <td colspan="6">Loading tickets…</td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+        </section>
+        <footer>AHUD TICKET MANAGER <span>STANDALONE SERVICE · AHUD APPLICATION-LAYER INTEGRATION</span></footer>
+    </main>
+    <script src="/static/app.js"></script>
+</body>
+
+</html>
