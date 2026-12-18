@@ -118,6 +118,9 @@ async function loadTickets() {
                 <span class="status ${esc(t.status)}">
                     ${informational ? "Information" : esc(t.status)}
                 </span>
+                ${t.status === "resolved" && t.resolved_by_email
+                    ? `<span class="muted">by ${esc(t.resolved_by_email)}</span>`
+                    : ""}
             </td>
 
             <td>
@@ -135,20 +138,64 @@ async function loadTickets() {
     `;
 }
 
+(function syncAhudSessionFromUrl() {
+    try {
+        const params = new URLSearchParams(window.location.search);
+        const email = (params.get("ahud_email") || "").trim();
+        const name = (params.get("ahud_name") || "").trim();
+        const token = (params.get("ahud_token") || "").trim();
+        const apiUrl = (params.get("ahud_api") || "").trim();
+        if (email) localStorage.setItem("ahud_ticket_user_email", email);
+        if (name) localStorage.setItem("ahud_ticket_user_name", name);
+        if (token) localStorage.setItem("ahud_ticket_token", token);
+        if (apiUrl) localStorage.setItem("ahud_ticket_api", apiUrl);
+    } catch {}
+})();
+
+async function syncAhudEmployees() {
+    try {
+        const token = (localStorage.getItem("ahud_ticket_token") || "").trim();
+        const apiUrl = (localStorage.getItem("ahud_ticket_api") || "").trim().replace(/\/$/, "");
+        if (!token || !apiUrl) return;
+        const r = await fetch(`${apiUrl}/auth/users`, {
+            headers: { Authorization: `Bearer ${token}` }
+        });
+        if (!r.ok) return;
+        const users = await r.json();
+        if (!Array.isArray(users) || users.length === 0) return;
+        await api("/api/employees/sync-ahud", {
+            method: "POST",
+            body: JSON.stringify({ users })
+        });
+    } catch {}
+}
+
+function getAhudSessionEmail() {
+    try {
+        return (localStorage.getItem("ahud_ticket_user_email") || "").trim();
+    } catch {
+        return "";
+    }
+}
+
 window.toggleStatus = async (id, status) => {
-    const actor = prompt("AHUD employee ID:", "admin");
-    if (!actor) return;
+    let actorEmail = getAhudSessionEmail();
+    if (!actorEmail) {
+        actorEmail = (prompt("AHUD email / employee ID:", "") || "").trim();
+        if (!actorEmail) return;
+    }
 
     await api(`/api/tickets/${id}/status`, {
         method: "PATCH",
         body: JSON.stringify({
             status: status === "open" ? "resolved" : "open",
-            actor_id: actor,
+            actor_id: actorEmail,
+            resolved_by_email: actorEmail,
             reason: "Updated from dashboard"
         })
     });
 
-    await load();
+    await syncAhudEmployees().finally(() => load());
 };
 
 $("#syncBtn").onclick = async () => {
@@ -157,6 +204,7 @@ $("#syncBtn").onclick = async () => {
     b.textContent = "Syncing…";
 
     try {
+        await syncAhudEmployees();
         const r = await api("/api/sync/gmail", { method: "POST" });
 
         alert(
@@ -168,7 +216,7 @@ $("#syncBtn").onclick = async () => {
             `Duplicates skipped: ${r.duplicates_skipped}`
         );
 
-        await load();
+        await syncAhudEmployees().finally(() => load());
 
     } catch (e) {
         alert("Gmail sync failed: " + e.message);
@@ -182,4 +230,4 @@ $("#syncBtn").onclick = async () => {
 $("#search").addEventListener("input", loadTickets);
 $("#status").addEventListener("change", loadTickets);
 
-load();
+syncAhudEmployees().finally(() => load());

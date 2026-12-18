@@ -5,7 +5,7 @@ from sqlalchemy import select, func
 
 from .models import Ticket, ProcessedMessage, AuditLog, Employee
 from .classifier import classify, resolution_match
-from .assignment import round_robin_assign
+from .assignment import round_robin_assign, random_assign_ahud
 
 
 def parse_dt(value):
@@ -93,7 +93,7 @@ def ingest_gmail_messages(db, messages):
             if cat["key"] == "information":
                 mark_informational(ticket, cat)
             else:
-                round_robin_assign(db, ticket)
+                random_assign_ahud(db, ticket)
 
             created += 1
 

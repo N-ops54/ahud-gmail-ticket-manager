@@ -1,6 +1,30 @@
+import random
 from datetime import datetime, timezone
 from sqlalchemy import select
 from .models import Employee, AssignmentCursor, AuditLog
+
+
+def random_assign_ahud(db, ticket, actor_id="system"):
+    eligible = db.scalars(select(Employee).where(Employee.active == True)).all()  # noqa: E712
+    non_demo = [e for e in eligible if e.employee_id not in {"E001", "E002", "E003"}]
+    pool = non_demo if non_demo else eligible
+    if not pool:
+        return None
+    chosen = random.choice(pool)
+    old = ticket.assignee_id
+    ticket.assignee_id = chosen.employee_id
+    ticket.assigned_at = datetime.now(timezone.utc)
+    db.add(
+        AuditLog(
+            ticket_uuid=ticket.ticket_uuid,
+            actor_id=actor_id,
+            action="random_ahud_assigned",
+            old_value={"assignee_id": old},
+            new_value={"assignee_id": chosen.employee_id},
+            reason=f"Random AHUD user assignment: {chosen.display_name}",
+        )
+    )
+    return chosen
 
 def round_robin_assign(db, ticket, actor_id="system"):
     eligible = db.scalars(select(Employee).where(Employee.active == True).order_by(Employee.employee_id)).all()

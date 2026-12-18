@@ -15,7 +15,7 @@ from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 from sqlalchemy.orm import Session
-from sqlalchemy import select, desc, func
+from sqlalchemy import select, desc, func, text
 
 from .database import Base, engine, get_db
 from .settings import settings
@@ -30,6 +30,9 @@ from .service import ingest_gmail_messages, seed_employees
 # --------------------------------------------------
 
 Base.metadata.create_all(bind=engine)
+with engine.begin() as _conn:
+    _conn.execute(text("ALTER TABLE email_tickets ADD COLUMN IF NOT EXISTS resolved_by_email VARCHAR(255);"))
+    _conn.execute(text("ALTER TABLE email_tickets ADD COLUMN IF NOT EXISTS resolved_at TIMESTAMPTZ;"))
 
 
 # --------------------------------------------------
@@ -91,6 +94,8 @@ def ticket_dict(t, db):
         "assignee_name": emp.display_name if emp else "Unassigned",
         "last_message_at": t.last_message_at.isoformat(),
         "last_reply_excerpt": t.last_reply_excerpt,
+        "resolved_by_email": t.resolved_by_email,
+        "resolved_at": t.resolved_at.isoformat() if t.resolved_at else None,
         "email_data": t.email_data
     }
 
@@ -124,6 +129,48 @@ def health():
         "status": "ok",
         "service": settings.app_name
     }
+
+
+@app.post("/api/employees/sync-ahud")
+def sync_ahud_employees(payload: dict, db: Session = Depends(get_db)):
+    users = payload.get("users") or []
+    synced = 0
+    active_ids = set()
+    for u in users:
+        if not isinstance(u, dict):
+            continue
+        if u.get("is_active") is False:
+            continue
+        uname = (u.get("username") or u.get("email") or "").strip()
+        if not uname:
+            continue
+        emp_id = uname[:80]
+        display = uname[:180]
+        active_ids.add(emp_id)
+        emp = db.get(Employee, emp_id)
+        if emp is None:
+            db.add(
+                Employee(
+                    employee_id=emp_id,
+                    display_name=display,
+                    active=True,
+                    eligible_categories=[],
+                )
+            )
+        else:
+            emp.display_name = display
+            emp.active = True
+        synced += 1
+
+    if synced > 0:
+        for demo_id in ("E001", "E002", "E003"):
+            if demo_id not in active_ids:
+                demo = db.get(Employee, demo_id)
+                if demo:
+                    demo.active = False
+        db.commit()
+
+    return {"synced": synced}
 
 
 # --------------------------------------------------
@@ -287,6 +334,12 @@ def update_status(
 
     old = t.status
     t.status = payload.status
+    if payload.status == "resolved":
+        t.resolved_by_email = (payload.resolved_by_email or payload.actor_id or "").strip() or None
+        t.resolved_at = datetime.now(timezone.utc)
+    elif payload.status == "open":
+        t.resolved_by_email = None
+        t.resolved_at = None
 
     db.add(
         AuditLog(

@@ -38,6 +38,8 @@ class Ticket(Base):
     last_message_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     last_reply_excerpt: Mapped[str] = mapped_column(Text, default="")
     auto_resolution_reason: Mapped[str] = mapped_column(Text, default="")
+    resolved_by_email: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 

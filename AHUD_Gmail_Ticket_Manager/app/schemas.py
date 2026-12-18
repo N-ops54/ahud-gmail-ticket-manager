@@ -5,6 +5,7 @@ class StatusUpdate(BaseModel):
     status: str
     actor_id: str
     reason: str = ""
+    resolved_by_email: Optional[str] = None
 
 class AssignRequest(BaseModel):
     employee_id: str
