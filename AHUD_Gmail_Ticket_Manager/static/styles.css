@@ -1,3 +1,4 @@
+
 @import url('https://fonts.googleapis.com/css2?family=DM+Mono:ital,wght@0,300;0,400;0,500;1,300;1,400;1,500&family=Quantico:wght@400;700&family=Space+Mono:wght@400;700&display=swap');
 
 :root {
@@ -67,6 +68,8 @@ body {
     gap: 14px;
 }
 
+/* HEADER BUTTONS */
+
 .pill {
     border: 1px solid #b7b7bc;
     border-radius: 30px;
@@ -75,7 +78,7 @@ body {
     font-size: 13px;
 }
 
-/* BUTTONS */
+/* Existing buttons */
 
 button {
     border: 0;
@@ -91,6 +94,39 @@ button {
 
 button:hover {
     opacity: .82;
+}
+
+/* BACK TO AHUD BUTTON */
+
+.back-to-ahud-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 9px;
+    padding: 12px 18px;
+    background: #f8f8f5;
+    color: #17171b;
+    border: 1px solid #b7b7bc;
+    border-radius: 30px;
+    text-decoration: none;
+    white-space: nowrap;
+    font-family: 'Quantico', sans-serif;
+    font-size: 13px;
+    font-weight: 700;
+    transition: all .2s ease;
+}
+
+.back-to-ahud-btn:hover {
+    background: #17171b;
+    color: #ffffff;
+    border-color: #17171b;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, .12);
+    transform: translateY(-1px);
+}
+
+.back-to-ahud-btn span {
+    font-size: 19px;
+    line-height: 1;
 }
 
 /* DASHBOARD GRID */
@@ -293,7 +329,7 @@ button:hover {
     background: #222;
 }
 
-.acceptance>small {
+.acceptance > small {
     color: #999;
     font-size: 12px;
 }
@@ -549,6 +585,7 @@ footer {
     }
 }
 
+/* INFORMATION AND SENDER TAGS */
 
 .tag-information {
     background: #00e5ff !important;
