@@ -22,7 +22,7 @@ from .settings import settings
 from .models import Ticket, Employee, TransferRequest, AuditLog
 from .schemas import StatusUpdate, AssignRequest, TransferCreate, TransferDecision
 from .gmail_service import fetch_messages
-from .service import ingest_gmail_messages, seed_employees, sync_employees_from_ahud_prod
+from .service import ingest_gmail_messages, seed_employees, sync_employees_from_ahud_prod, reassign_stale_tickets_to_ahud_prod
 from .assignment import DEMO_EMPLOYEE_IDS, random_assign_ahud
 from .ahud_auth import AhudUser, get_current_ahud_user, require_ahud_admin
 
@@ -110,6 +110,7 @@ def ticket_dict(t, db):
 def startup():
     with next(get_db()) as db:
         seed_employees(db, settings.dev_employees)
+        reassign_stale_tickets_to_ahud_prod(db)
 
 
 # --------------------------------------------------

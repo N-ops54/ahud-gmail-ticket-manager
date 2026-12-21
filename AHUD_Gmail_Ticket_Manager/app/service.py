@@ -100,8 +100,35 @@ def sync_employees_from_ahud_prod(db):
     return synced
 
 
-def ingest_gmail_messages(db, messages):
+def reassign_stale_tickets_to_ahud_prod(db):
+    """
+    Reassign any non-informational tickets whose assignee_id is missing or
+    no longer an active non-admin L1 hpl_prod employee (e.g. demo E001-E003,
+    hpl_dev, admin, l2_admin, or l2 users).
+    """
     sync_employees_from_ahud_prod(db)
+    active_ids = {
+        e.employee_id
+        for e in db.scalars(select(Employee).where(Employee.active == True)).all()  # noqa: E712
+        if e.employee_id not in {"E001", "E002", "E003"}
+    }
+    if not active_ids:
+        return 0
+
+    tickets = db.scalars(select(Ticket).where(Ticket.status != "informational")).all()
+    reassigned = 0
+    for ticket in tickets:
+        if not ticket.assignee_id or ticket.assignee_id not in active_ids:
+            if random_assign_ahud(db, ticket, actor_id="system-cleanup"):
+                reassigned += 1
+
+    if reassigned > 0:
+        db.commit()
+    return reassigned
+
+
+def ingest_gmail_messages(db, messages):
+    reassign_stale_tickets_to_ahud_prod(db)
     created = 0
     replies = 0
     duplicates = 0

@@ -118,12 +118,15 @@ function initialsFor(name) {
     return (parts[0] || "AH").slice(0, 2).toUpperCase();
 }
 
+let activeAhudEmployees = [];
+
 async function loadTeamCoverage() {
     try {
         const emps = await api("api/employees");
         const active = (Array.isArray(emps) ? emps : []).filter(
             e => e.active && !["E001", "E002", "E003"].includes(e.employee_id)
         );
+        activeAhudEmployees = active;
         const dots = $("#teamDots");
         if (!dots) return;
         if (!active.length) {
@@ -196,7 +199,16 @@ async function loadTickets() {
                 </span>
             </td>
 
-            <td>${informational ? "—" : esc(t.assignee_name)}</td>
+            <td>${informational ? "—" : (() => {
+                const curId = t.assignee_id || "";
+                const hasCur = activeAhudEmployees.some(e => e.employee_id === curId);
+                const opts = [
+                    ...(!curId ? [`<option value="" selected>Unassigned</option>`] : []),
+                    ...(curId && !hasCur ? [`<option value="${esc(curId)}" selected>${esc(t.assignee_name || curId)}</option>`] : []),
+                    ...activeAhudEmployees.map(e => `<option value="${esc(e.employee_id)}" ${e.employee_id === curId ? "selected" : ""}>${esc(e.display_name)}</option>`),
+                ].join("");
+                return `<select class="owner-select" style="max-width:170px;padding:4px 8px;border-radius:8px;border:1px solid rgba(0,0,0,0.16);background:#fff;font-size:0.82rem;font-weight:600;cursor:pointer;" onchange="changeTicketOwner('${t.ticket_uuid}', this.value)">${opts}</select>`;
+            })()}</td>
 
             <td>${date(t.received_at)}</td>
 
@@ -262,6 +274,24 @@ async function syncAhudEmployees() {
         });
     } catch {}
 }
+
+window.changeTicketOwner = async (id, employeeId) => {
+    if (!employeeId) return;
+    const actorEmail = getAhudSessionEmail() || "admin";
+    try {
+        await api(`api/tickets/${id}/assign`, {
+            method: "POST",
+            body: JSON.stringify({
+                employee_id: employeeId,
+                actor_id: actorEmail,
+                reason: "Owner changed from dashboard"
+            })
+        });
+        await load();
+    } catch (e) {
+        alert("Failed to change owner: " + (e?.message || e));
+    }
+};
 
 window.toggleStatus = async (id, status) => {
     const actorEmail = getAhudSessionEmail();
