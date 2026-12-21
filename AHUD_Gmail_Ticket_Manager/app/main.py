@@ -23,6 +23,8 @@ from .models import Ticket, Employee, TransferRequest, AuditLog
 from .schemas import StatusUpdate, AssignRequest, TransferCreate, TransferDecision
 from .gmail_service import fetch_messages
 from .service import ingest_gmail_messages, seed_employees, sync_employees_from_ahud_prod
+from .assignment import DEMO_EMPLOYEE_IDS, random_assign_ahud
+from .ahud_auth import AhudUser, get_current_ahud_user, require_ahud_admin
 
 
 # --------------------------------------------------
@@ -131,11 +133,51 @@ def health():
     }
 
 
+@app.get("/api/me")
+def get_me(current_user: AhudUser = Depends(get_current_ahud_user)):
+    return {
+        "username": current_user.username,
+        "email": current_user.email,
+        "role": current_user.role,
+        "is_admin": current_user.is_admin,
+    }
+
+
+def _assert_ticket_access(ticket: Ticket, current_user: AhudUser) -> None:
+    if current_user.is_admin:
+        return
+    if ticket.assignee_id not in current_user.assignee_ids:
+        raise HTTPException(
+            status_code=403,
+            detail="You can only view or update tickets assigned to you.",
+        )
+
+
 @app.post("/api/employees/sync-ahud")
-def sync_ahud_employees(payload: dict, db: Session = Depends(get_db)):
+def sync_ahud_employees(
+    payload: dict,
+    db: Session = Depends(get_db),
+    _current_user: AhudUser = Depends(get_current_ahud_user),
+):
     prod_synced = sync_employees_from_ahud_prod(db)
     if prod_synced > 0:
-        return {"synced": prod_synced, "source": "hpl_prod"}
+        inactive_ids = {
+            e.employee_id
+            for e in db.scalars(select(Employee).where(Employee.active == False)).all()  # noqa: E712
+        } | DEMO_EMPLOYEE_IDS
+        stale_tickets = db.scalars(
+            select(Ticket).where(
+                Ticket.status != "informational",
+                Ticket.assignee_id.in_(inactive_ids),
+            )
+        ).all()
+        for ticket in stale_tickets:
+            ticket.assignee_id = None
+            ticket.assigned_at = None
+            random_assign_ahud(db, ticket, actor_id="ahud-sync")
+        if stale_tickets:
+            db.commit()
+        return {"synced": prod_synced, "source": "hpl_prod", "reassigned": len(stale_tickets)}
     return {"synced": 0, "source": "hpl_prod_unavailable"}
 
 
@@ -144,42 +186,58 @@ def sync_ahud_employees(payload: dict, db: Session = Depends(get_db)):
 # --------------------------------------------------
 
 @app.get("/api/dashboard")
-def dashboard(db: Session = Depends(get_db)):
+def dashboard(
+    db: Session = Depends(get_db),
+    current_user: AhudUser = Depends(get_current_ahud_user),
+):
+    scope_filters = [] if current_user.is_admin else [Ticket.assignee_id.in_(current_user.assignee_ids)]
+
     total = db.scalar(
         select(func.count()).select_from(Ticket)
-        .where(Ticket.status != "informational")
+        .where(Ticket.status != "informational", *scope_filters)
     ) or 0
 
     open_count = db.scalar(
         select(func.count()).select_from(Ticket)
-        .where(Ticket.status == "open")
+        .where(Ticket.status == "open", *scope_filters)
     ) or 0
 
     resolved = db.scalar(
         select(func.count()).select_from(Ticket)
-        .where(Ticket.status == "resolved")
+        .where(Ticket.status == "resolved", *scope_filters)
     ) or 0
 
     categories = db.execute(
         select(Ticket.category_name, func.count())
+        .where(*scope_filters)
         .group_by(Ticket.category_name)
     ).all()
 
     latest = db.scalars(
-        select(Ticket).order_by(desc(Ticket.received_at)).limit(8)
+        select(Ticket)
+        .where(*scope_filters)
+        .order_by(desc(Ticket.received_at))
+        .limit(8)
     ).all()
+
+    informational_count = (
+        db.scalar(
+            select(func.count()).select_from(Ticket)
+            .where(Ticket.status == "informational")
+        ) or 0
+        if current_user.is_admin
+        else 0
+    )
 
     return {
         "total": total,
         "open": open_count,
         "resolved": resolved,
-        "informational": db.scalar(
-            select(func.count()).select_from(Ticket)
-            .where(Ticket.status == "informational")
-        ) or 0,
+        "informational": informational_count,
         "resolution_rate": round(resolved * 100 / total) if total else 0,
         "categories": [{"name": n, "count": c} for n, c in categories],
-        "latest": [ticket_dict(t, db) for t in latest]
+        "latest": [ticket_dict(t, db) for t in latest],
+        "scope": "all" if current_user.is_admin else "assigned",
     }
 
 
@@ -194,7 +252,8 @@ def list_tickets(
     assignee: str = "all",
     q: str = "",
     limit: int = 200,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: AhudUser = Depends(get_current_ahud_user),
 ):
 
     stmt = (
@@ -203,14 +262,16 @@ def list_tickets(
         .limit(min(limit, 500))
     )
 
+    if not current_user.is_admin:
+        stmt = stmt.where(Ticket.assignee_id.in_(current_user.assignee_ids))
+    elif assignee != "all":
+        stmt = stmt.where(Ticket.assignee_id == assignee)
+
     if status != "all":
         stmt = stmt.where(Ticket.status == status)
 
     if category != "all":
         stmt = stmt.where(Ticket.category_key == category)
-
-    if assignee != "all":
-        stmt = stmt.where(Ticket.assignee_id == assignee)
 
     if q:
         stmt = stmt.where(
@@ -230,7 +291,8 @@ def list_tickets(
 @app.get("/api/tickets/{ticket_uuid}")
 def get_ticket(
     ticket_uuid: UUID,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: AhudUser = Depends(get_current_ahud_user),
 ):
 
     t = db.get(Ticket, ticket_uuid)
@@ -241,6 +303,7 @@ def get_ticket(
             detail="Ticket not found"
         )
 
+    _assert_ticket_access(t, current_user)
     return ticket_dict(t, db)
 
 
@@ -252,7 +315,10 @@ def get_ticket(
     "/api/sync/gmail",
     dependencies=[Depends(require_service_key)]
 )
-def sync_gmail(db: Session = Depends(get_db)):
+def sync_gmail(
+    db: Session = Depends(get_db),
+    _current_user: AhudUser = Depends(get_current_ahud_user),
+):
 
     try:
         messages = fetch_messages()
@@ -274,7 +340,8 @@ def sync_gmail(db: Session = Depends(get_db)):
 def update_status(
     ticket_uuid: UUID,
     payload: StatusUpdate,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: AhudUser = Depends(get_current_ahud_user),
 ):
 
     t = db.get(Ticket, ticket_uuid)
@@ -284,6 +351,8 @@ def update_status(
             status_code=404,
             detail="Ticket not found"
         )
+
+    _assert_ticket_access(t, current_user)
         
     if t.status == "informational":
         raise HTTPException(
@@ -298,10 +367,17 @@ def update_status(
             detail="status must be open or resolved"
         )
 
+    actor = current_user.username if not current_user.is_admin else (payload.actor_id or current_user.username)
+    resolver_email = (
+        current_user.email
+        if not current_user.is_admin
+        else ((payload.resolved_by_email or payload.actor_id or current_user.email or "").strip() or None)
+    )
+
     old = t.status
     t.status = payload.status
     if payload.status == "resolved":
-        t.resolved_by_email = (payload.resolved_by_email or payload.actor_id or "").strip() or None
+        t.resolved_by_email = resolver_email
         t.resolved_at = datetime.now(timezone.utc)
     elif payload.status == "open":
         t.resolved_by_email = None
@@ -310,7 +386,7 @@ def update_status(
     db.add(
         AuditLog(
             ticket_uuid=t.ticket_uuid,
-            actor_id=payload.actor_id,
+            actor_id=actor,
             action="manual_status_change",
             old_value={"status": old},
             new_value={"status": t.status},
@@ -331,7 +407,8 @@ def update_status(
 def assign_ticket(
     ticket_uuid: UUID,
     payload: AssignRequest,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_admin: AhudUser = Depends(require_ahud_admin),
 ):
 
     t = db.get(Ticket, ticket_uuid)
@@ -371,7 +448,8 @@ def assign_ticket(
 def create_transfer(
     ticket_uuid: UUID,
     payload: TransferCreate,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: AhudUser = Depends(get_current_ahud_user),
 ):
 
     t = db.get(Ticket, ticket_uuid)
@@ -382,9 +460,12 @@ def create_transfer(
             detail="Ticket not found"
         )
 
+    _assert_ticket_access(t, current_user)
+    requester = current_user.username if not current_user.is_admin else (payload.requester_id or current_user.username)
+
     tr = TransferRequest(
         ticket_uuid=t.ticket_uuid,
-        requester_id=payload.requester_id,
+        requester_id=requester,
         requested_employee_id=payload.requested_employee_id,
         reason=payload.reason
     )
@@ -404,7 +485,10 @@ def create_transfer(
 # --------------------------------------------------
 
 @app.get("/api/transfer-requests")
-def get_transfers(db: Session = Depends(get_db)):
+def get_transfers(
+    db: Session = Depends(get_db),
+    _admin: AhudUser = Depends(require_ahud_admin),
+):
 
     rows = db.scalars(
         select(TransferRequest)
@@ -432,7 +516,8 @@ def get_transfers(db: Session = Depends(get_db)):
 def decide_transfer(
     request_id: int,
     payload: TransferDecision,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_admin: AhudUser = Depends(require_ahud_admin),
 ):
 
     tr = db.get(TransferRequest, request_id)
@@ -520,7 +605,7 @@ def decide_transfer(
 # --------------------------------------------------
 
 @app.get("/api/config/categories")
-def categories():
+def categories(_current_user: AhudUser = Depends(get_current_ahud_user)):
 
     return json.loads(
         (Path("config") / "categories.json").read_text(
@@ -534,7 +619,10 @@ def categories():
 # --------------------------------------------------
 
 @app.get("/api/employees")
-def employees(db: Session = Depends(get_db)):
+def employees(
+    db: Session = Depends(get_db),
+    _current_user: AhudUser = Depends(get_current_ahud_user),
+):
 
     return [
         {

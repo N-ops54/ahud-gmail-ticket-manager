@@ -1,9 +1,14 @@
+from pathlib import Path
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+
 
 class Settings(BaseSettings):
     app_name: str = "AHUD Gmail Ticket Manager"
     app_env: str = "development"
     app_api_key: str = "replace-me"
+    ahud_api_base_url: str = "http://127.0.0.1:8001"
     database_url: str = "postgresql+psycopg://postgres:postgres@localhost:5432/ahud_email_tickets"
     ahud_prod_database_url: str = "postgresql+psycopg://hpl_user:hispostgres@localhost:5432/hpl_prod"
     gmail_user: str = ""
@@ -14,6 +19,6 @@ class Settings(BaseSettings):
     gmail_token_file: str = "token.json"
     gmail_sync_on_startup: bool = False
     dev_employees: str = "E001:Alex Rivera,E002:Noah Williams,E003:Daniel Kim"
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(env_file=str(BASE_DIR / ".env"), extra="ignore")
 
 settings = Settings()

@@ -4,13 +4,19 @@ from sqlalchemy import select
 from .models import Employee, AssignmentCursor, AuditLog
 
 
+DEMO_EMPLOYEE_IDS = {"E001", "E002", "E003"}
+
+
 def random_assign_ahud(db, ticket, actor_id="system"):
-    eligible = db.scalars(select(Employee).where(Employee.active == True)).all()  # noqa: E712
-    non_demo = [e for e in eligible if e.employee_id not in {"E001", "E002", "E003"}]
-    pool = non_demo if non_demo else eligible
-    if not pool:
+    eligible = db.scalars(
+        select(Employee).where(
+            Employee.active == True,  # noqa: E712
+            Employee.employee_id.notin_(DEMO_EMPLOYEE_IDS),
+        )
+    ).all()
+    if not eligible:
         return None
-    chosen = random.choice(pool)
+    chosen = random.choice(eligible)
     old = ticket.assignee_id
     ticket.assignee_id = chosen.employee_id
     ticket.assigned_at = datetime.now(timezone.utc)
