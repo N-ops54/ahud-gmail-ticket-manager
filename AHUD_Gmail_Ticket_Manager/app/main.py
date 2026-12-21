@@ -22,7 +22,7 @@ from .settings import settings
 from .models import Ticket, Employee, TransferRequest, AuditLog
 from .schemas import StatusUpdate, AssignRequest, TransferCreate, TransferDecision
 from .gmail_service import fetch_messages
-from .service import ingest_gmail_messages, seed_employees
+from .service import ingest_gmail_messages, seed_employees, sync_employees_from_ahud_prod
 
 
 # --------------------------------------------------
@@ -133,44 +133,10 @@ def health():
 
 @app.post("/api/employees/sync-ahud")
 def sync_ahud_employees(payload: dict, db: Session = Depends(get_db)):
-    users = payload.get("users") or []
-    synced = 0
-    active_ids = set()
-    for u in users:
-        if not isinstance(u, dict):
-            continue
-        if u.get("is_active") is False:
-            continue
-        uname = (u.get("username") or u.get("email") or "").strip()
-        if not uname:
-            continue
-        emp_id = uname[:80]
-        display = uname[:180]
-        active_ids.add(emp_id)
-        emp = db.get(Employee, emp_id)
-        if emp is None:
-            db.add(
-                Employee(
-                    employee_id=emp_id,
-                    display_name=display,
-                    active=True,
-                    eligible_categories=[],
-                )
-            )
-        else:
-            emp.display_name = display
-            emp.active = True
-        synced += 1
-
-    if synced > 0:
-        for demo_id in ("E001", "E002", "E003"):
-            if demo_id not in active_ids:
-                demo = db.get(Employee, demo_id)
-                if demo:
-                    demo.active = False
-        db.commit()
-
-    return {"synced": synced}
+    prod_synced = sync_employees_from_ahud_prod(db)
+    if prod_synced > 0:
+        return {"synced": prod_synced, "source": "hpl_prod"}
+    return {"synced": 0, "source": "hpl_prod_unavailable"}
 
 
 # --------------------------------------------------

@@ -1,11 +1,12 @@
 
 from datetime import datetime, timezone
 
-from sqlalchemy import select, func
+from sqlalchemy import create_engine, select, func, text
 
 from .models import Ticket, ProcessedMessage, AuditLog, Employee
 from .classifier import classify, resolution_match
 from .assignment import round_robin_assign, random_assign_ahud
+from .settings import settings
 
 
 def parse_dt(value):
@@ -41,7 +42,66 @@ def mark_informational(ticket, category):
     ticket.status = "informational"
 
 
+def sync_employees_from_ahud_prod(db):
+    """
+    Sync active non-admin L1 users directly from hpl_prod's auth.users table
+    so Ticket Manager never assigns tickets to hpl_dev or admin/L2 users.
+    """
+    prod_url = (settings.ahud_prod_database_url or "").strip()
+    if not prod_url:
+        return 0
+    excluded_roles = {"admin", "l2_admin", "l2"}
+    try:
+        prod_engine = create_engine(prod_url, pool_pre_ping=True)
+        with prod_engine.connect() as conn:
+            rows = conn.execute(
+                text("SELECT username, email, role, is_active FROM auth.users WHERE username IS NOT NULL")
+            ).fetchall()
+        prod_engine.dispose()
+    except Exception:
+        return 0
+
+    active_ids = set()
+    synced = 0
+    for r in rows:
+        uname = (r[0] or r[1] or "").strip()
+        if not uname:
+            continue
+        role_lower = (r[2] or "").strip().lower()
+        is_active = r[3]
+        if (is_active is False) or (role_lower in excluded_roles):
+            continue
+        emp_id = uname[:80]
+        display = uname[:180]
+        active_ids.add(emp_id)
+        emp = db.get(Employee, emp_id)
+        if emp is None:
+            db.add(
+                Employee(
+                    employee_id=emp_id,
+                    display_name=display,
+                    active=True,
+                    eligible_categories=[],
+                )
+            )
+        else:
+            emp.display_name = display
+            emp.active = True
+        synced += 1
+
+    if synced > 0:
+        # Deactivate any employee not in active hpl_prod L1 users (e.g. demo or hpl_dev or admin/L2)
+        all_emps = db.scalars(select(Employee)).all()
+        for emp in all_emps:
+            if emp.employee_id not in active_ids:
+                emp.active = False
+        db.commit()
+
+    return synced
+
+
 def ingest_gmail_messages(db, messages):
+    sync_employees_from_ahud_prod(db)
     created = 0
     replies = 0
     duplicates = 0
