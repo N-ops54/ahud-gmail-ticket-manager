@@ -1,11 +1,10 @@
-
 <!doctype html>
 <html lang="en">
 
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>AHUD · Talent-like Ticket Desk</title>
+    <title>AHUD · Ticket Desk & TAT Monitor</title>
     <link rel="stylesheet" href="./static/styles.css">
 </head>
 
@@ -20,15 +19,13 @@
             <div class="topright">
                 <span id="userScopePill" class="pill">Checking AHUD session…</span>
 
-                <button id="syncBtn">Sync inbox ↗</button>
+                <button id="refreshBtn" class="ghost-btn" type="button"
+                    title="Refresh dashboard data without full reload">↻ Refresh</button>
 
-                <!-- Back to AHUD navigation -->
-                <a
-                    id="backToAhudBtn"
-                    class="back-to-ahud-btn"
-                    href="/taskmanager/hub"
-                    aria-label="Return to AHUD Task Manager"
-                >
+                <button id="syncBtn" type="button">Sync inbox ↗</button>
+
+                <a id="backToAhudBtn" class="back-to-ahud-btn" href="/taskmanager/hub"
+                    aria-label="Return to AHUD Task Manager">
                     <span aria-hidden="true">←</span>
                     Back to AHUD
                 </a>
@@ -37,111 +34,288 @@
 
         <section id="authGate" class="card" style="display:none;margin:24px 0;padding:32px;text-align:center;">
             <h2 style="margin:0 0 10px;">TASK-MANAGER-HIS Login Required</h2>
-            <p id="authGateMsg" style="margin:0 0 18px;opacity:.85;">Sign in via TASK-MANAGER-HIS (AHUD Hub) and click the Ticket Manager card to view your assigned tickets.</p>
-            <a id="hubBackLink" href="/taskmanager/hub" style="display:inline-block;padding:10px 18px;border-radius:999px;background:#111;color:#fff;text-decoration:none;font-weight:600;">Open AHUD Hub ↗</a>
+            <p id="authGateMsg" style="margin:0 0 18px;opacity:.85;">Sign in via TASK-MANAGER-HIS (AHUD Hub) and click
+                the Ticket Manager card to view your assigned tickets.</p>
+            <a id="hubBackLink" href="/taskmanager/hub"
+                style="display:inline-block;padding:10px 18px;border-radius:999px;background:#111;color:#fff;text-decoration:none;font-weight:600;">Open
+                AHUD Hub ↗</a>
         </section>
 
-        <section class="grid">
-            <article class="hero card">
-                <div class="micro">● EMAIL OPERATIONS · LIVE QUEUE</div>
-                <h2>Every email,<br><span>accounted for.</span></h2>
-                <p>Fresh conversations become tickets. Replies stay attached to their original thread.</p>
-            </article>
-
-            <article class="card score">
-                <div class="cardhead">Open tickets <span>01 / QUEUE</span></div>
-                <strong id="openCount">—</strong>
-                <div class="sub">Needs attention</div>
-                <div class="ring">●</div>
-            </article>
-
-            <article class="card shortlist">
-                <div class="cardhead">Team coverage <span>ASSIGNEES</span></div>
-                <div id="teamDots" class="avatars"><b>AHUD team</b></div>
-                <p>Random HUD assignment (non-admin)</p>
-            </article>
-
-            <article class="card pipeline">
-                <div class="cardhead">Ticket pipeline <span id="totalLabel">— total</span></div>
-                <div class="bar"><i id="openBar"></i><i id="resolvedBar"></i></div>
-                <div class="stats">
-                    <div><b id="totalCount">—</b><small>Total tickets</small></div>
-                    <div><b id="resolvedCount">—</b><small>Resolved</small></div>
-                    <div><b id="rate">—%</b><small>Resolution rate</small></div>
-                </div>
-            </article>
-
-            <article class="card acceptance">
-                <div class="cardhead">Resolution policy <span>RULE ENGINE</span></div>
-                <strong>2 <small>modes</small></strong>
-                <p>
-                    <span class="dot lime"></span> Reply-based auto close<br>
-                    <span class="dot dark"></span> Manual close by employee
-                </p>
-                <small>Only approved categories auto-resolve.</small>
-            </article>
-
-            <article class="card activity">
-                <div class="cardhead">Latest activity <span>TICKETS</span></div>
-                <div id="latest"></div>
-            </article>
-
-            <article class="card offer">
-                <div class="micro">● ASSIGNMENT LOGIC</div>
-                <h3>Right ticket.<br>Right owner.</h3>
-                <p>Round robin by category, with admin override and audited transfer requests.</p>
-            </article>
-
-            <article class="card coverage">
-                <div class="cardhead">Category mix <span>INCOMING</span></div>
-                <div id="categories" class="categorylist"></div>
-            </article>
-        </section>
-
-        <section class="tickets card">
-            <div class="tickethead">
-                <div>
-                    <span class="eyebrow">WORKSPACE</span>
-                    <h2>Ticket queue</h2>
+        <section id="workspace" class="workspace-layout" style="display:none;">
+            <!-- LEFT: ONE CONSOLIDATED OPERATIONS OVERVIEW CARD -->
+            <aside class="card overview-card" aria-label="Operations Overview">
+                <div class="overview-hero">
+                    <div class="micro">● EMAIL OPERATIONS · LIVE QUEUE</div>
+                    <h2>Operations<br><span>Overview</span></h2>
+                    <p>Fresh conversations become tickets. Replies stay attached to their original thread.</p>
                 </div>
 
-                <div class="filters">
-                    <input id="search" placeholder="Search subject">
-                    <select id="status">
-                        <option value="all">All statuses</option>
-                        <option value="open">Open</option>
-                        <option value="resolved">Resolved</option>
-                        <option value="informational">Information</option>
-                    </select>
-                </div>
-            </div>
+                <!-- Primary KPI Strip -->
+                <div class="overview-section">
+                    <div class="cardhead">Queue summary <span id="scopeBadge">—</span></div>
+                    <div class="kpi-grid">
+                        <div class="kpi-box kpi-open">
+                            <span class="kpi-label">Open tickets</span>
+                            <strong id="openCount">—</strong>
+                            <small>Needs attention</small>
+                        </div>
+                        <div class="kpi-box kpi-overdue">
+                            <span class="kpi-label">Overdue SLA</span>
+                            <strong id="overdueCount">—</strong>
+                            <small id="srOverdueNote">0 Summary/Revoke</small>
+                        </div>
+                        <div class="kpi-box">
+                            <span class="kpi-label">Ageing</span>
+                            <strong id="ageingCount">—</strong>
+                            <small>Near threshold</small>
+                        </div>
+                        <div class="kpi-box">
+                            <span class="kpi-label">Resolved</span>
+                            <strong id="resolvedCount">—</strong>
+                            <small id="rateLabel">0% rate</small>
+                        </div>
+                    </div>
 
-            <div class="tablewrap">
-                <table>
-                    <thead>
-                        <tr>
-                            <th>EMAIL / THREAD</th>
-                            <th>CATEGORY</th>
-                            <th>ASSIGNED TO</th>
-                            <th>RECEIVED</th>
-                            <th>STATUS</th>
-                            <th>ACTION</th>
-                        </tr>
-                    </thead>
-                    <tbody id="ticketRows">
-                        <tr>
-                            <td colspan="6">Loading tickets…</td>
-                        </tr>
-                    </tbody>
-                </table>
+                    <div class="pipeline-compact">
+                        <div class="cardhead subhead">Ticket pipeline <span id="totalLabel">— total</span></div>
+                        <div class="bar" aria-label="Open vs resolved ratio">
+                            <i id="openBar" title="Open tickets"></i>
+                            <i id="resolvedBar" title="Resolved tickets"></i>
+                        </div>
+                        <div class="stats">
+                            <div><b id="totalCount">—</b><small>Total</small></div>
+                            <div><b id="avgTatValue">—</b><small>Avg TAT</small></div>
+                            <div><b id="rate">—%</b><small>Rate</small></div>
+                        </div>
+                    </div>
+
+                    <div class="mini-metrics">
+                        <div class="mini-metric-row">
+                            <span>Within SLA (open)</span>
+                            <b id="withinSlaCount">—</b>
+                        </div>
+                        <div class="mini-metric-row" id="unassignedMetricRow">
+                            <span>Unassigned (open)</span>
+                            <b id="unassignedCount">—</b>
+                        </div>
+                        <div class="mini-metric-row" id="infoMetricRow">
+                            <span>Information (excluded)</span>
+                            <b id="infoCount">—</b>
+                        </div>
+                        <div class="mini-metric-row">
+                            <span>Oldest open ticket</span>
+                            <b id="oldestOpenValue">—</b>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Team Coverage -->
+                <div class="overview-section" id="teamCoverageSection">
+                    <div class="cardhead">Team coverage <span>ASSIGNEES</span></div>
+                    <div id="teamDots" class="avatars"><b>AHUD team</b></div>
+                    <p class="section-note" id="teamCoverageNote">Random HUD assignment (non-admin)</p>
+                </div>
+
+                <!-- Resolution Policy & SLA Rules -->
+                <div class="overview-section">
+                    <div class="cardhead">Resolution &amp; SLA <span>RULE ENGINE</span></div>
+                    <div class="policy-row">
+                        <strong class="policy-num">2 <small>modes</small></strong>
+                        <div class="policy-legend">
+                            <div><span class="dot lime"></span> Reply-based auto close</div>
+                            <div><span class="dot dark"></span> Manual close by employee</div>
+                        </div>
+                    </div>
+                    <div class="sla-rules-box">
+                        <div><b>Summary / Revoke:</b> &gt; 2h threshold</div>
+                        <div><b>Other actionable:</b> &gt; 5h threshold</div>
+                        <div><b>Information:</b> excluded from SLA</div>
+                    </div>
+                    <small class="section-note">Only approved categories auto-resolve. TAT always runs from original
+                        received timestamp.</small>
+                </div>
+
+                <!-- Assignment Logic -->
+                <div class="overview-section overview-peach">
+                    <div class="micro">● ASSIGNMENT LOGIC</div>
+                    <h3>Right ticket. Right owner.</h3>
+                    <p>Round robin by category, with admin override and audited transfer requests.</p>
+                </div>
+
+                <!-- Category Mix -->
+                <div class="overview-section">
+                    <div class="cardhead">Category mix <span>INCOMING</span></div>
+                    <div id="categories" class="categorylist"></div>
+                </div>
+
+                <!-- Latest Activity -->
+                <div class="overview-section">
+                    <div class="cardhead">Latest activity <span>TICKETS</span></div>
+                    <div id="latest"></div>
+                </div>
+            </aside>
+
+            <!-- RIGHT: WORKLOAD (ADMIN) + DENSE SORTABLE TICKET QUEUE -->
+            <div class="right-column">
+                <!-- Admin-only Employee Workload Card -->
+                <section id="workloadSection" class="card workload-card" style="display:none;"
+                    aria-label="Employee Workload">
+                    <div class="workload-head">
+                        <div>
+                            <span class="eyebrow">ADMIN MONITORING</span>
+                            <h2>Employee workload &amp; SLA balance</h2>
+                        </div>
+                        <div class="workload-meta">
+                            <span id="teamAvgOpenPill" class="pill-soft">Avg open: —</span>
+                            <button id="toggleWorkloadBtn" class="mini ghost-btn" type="button">Collapse</button>
+                        </div>
+                    </div>
+                    <div id="workloadBody" class="workload-body">
+                        <div class="tablewrap workload-tablewrap">
+                            <table class="dense-table workload-table">
+                                <thead>
+                                    <tr>
+                                        <th>EMPLOYEE</th>
+                                        <th>BALANCE</th>
+                                        <th>ASSIGNED</th>
+                                        <th>OPEN</th>
+                                        <th>RESOLVED</th>
+                                        <th>OVERDUE</th>
+                                        <th>AVG TAT</th>
+                                        <th>OLDEST OPEN</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="workloadRows">
+                                    <tr>
+                                        <td colspan="8">Loading workload…</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- Admin-only Pending Transfers Bar -->
+                <section id="transferSection" class="card transfer-card" style="display:none;"
+                    aria-label="Pending Transfer Requests">
+                    <div class="workload-head">
+                        <div>
+                            <span class="eyebrow">TRANSFER REQUESTS</span>
+                            <h3>Pending approvals <span id="pendingTransferCount" class="count-chip">0</span></h3>
+                        </div>
+                        <button id="toggleTransfersBtn" class="mini ghost-btn" type="button">Hide</button>
+                    </div>
+                    <div id="transferList" class="transfer-list"></div>
+                </section>
+
+                <!-- Ticket Queue Card -->
+                <section class="tickets card" aria-label="Ticket Queue">
+                    <div class="tickethead">
+                        <div>
+                            <span class="eyebrow">WORKSPACE</span>
+                            <h2>Ticket queue <span id="visibleTicketCount" class="count-chip">0</span></h2>
+                        </div>
+                        <div class="queue-meta">
+                            <span id="lastRefreshed" class="muted-inline">Updated —</span>
+                            <button id="resetFiltersBtn" class="mini ghost-btn" type="button">Reset filters</button>
+                        </div>
+                    </div>
+
+                    <!-- Quick Filter Chips -->
+                    <div class="quick-filters" role="group" aria-label="Quick filters">
+                        <button class="chip active" type="button" data-quick="all">All</button>
+                        <button class="chip" type="button" data-quick="my_open">My Open</button>
+                        <button class="chip chip-ageing" type="button" data-quick="ageing">Ageing</button>
+                        <button class="chip chip-overdue" type="button" data-quick="overdue">Overdue</button>
+                        <button class="chip" type="button" data-quick="unassigned"
+                            id="chipUnassigned">Unassigned</button>
+                        <button class="chip" type="button" data-quick="resolved">Resolved</button>
+                    </div>
+
+                    <!-- Detailed Filter Bar -->
+                    <div class="filters">
+                        <input id="search" type="search" placeholder="Search ID, subject, sender or thread…"
+                            aria-label="Search tickets">
+                        <select id="categoryFilter" aria-label="Filter by category">
+                            <option value="all">All categories</option>
+                        </select>
+                        <select id="status" aria-label="Filter by status">
+                            <option value="all">All statuses</option>
+                            <option value="open">Open</option>
+                            <option value="resolved">Resolved</option>
+                            <option value="informational">Information</option>
+                        </select>
+                        <select id="employeeFilter" aria-label="Filter by employee">
+                            <option value="all">All employees</option>
+                        </select>
+                        <select id="ageingFilter" aria-label="Filter by ageing or SLA status">
+                            <option value="all">All SLA states</option>
+                            <option value="overdue">Overdue</option>
+                            <option value="overdue_sr">Overdue (Summary / Revoke)</option>
+                            <option value="ageing">Ageing (Near SLA)</option>
+                            <option value="within_sla">Within SLA</option>
+                            <option value="resolved">Resolved (TAT stopped)</option>
+                            <option value="informational">Informational (Excluded)</option>
+                        </select>
+                        <select id="sortSelect" aria-label="Sort tickets">
+                            <option value="priority">Sort: SLA Priority (Default)</option>
+                            <option value="received_desc">Sort: Received (Newest)</option>
+                            <option value="received_asc">Sort: Received (Oldest)</option>
+                            <option value="tat_desc">Sort: TAT (Highest)</option>
+                            <option value="tat_asc">Sort: TAT (Lowest)</option>
+                            <option value="category">Sort: Classification</option>
+                            <option value="assignee">Sort: Assigned</option>
+                            <option value="status">Sort: Status</option>
+                        </select>
+                    </div>
+
+                    <div class="tablewrap">
+                        <table class="dense-table ticket-table">
+                            <thead>
+                                <tr>
+                                    <th class="sortable" data-sort="ticket_uuid">TICKET ID</th>
+                                    <th class="sortable" data-sort="subject">SUBJECT</th>
+                                    <th class="sortable" data-sort="sender">SENDER</th>
+                                    <th class="sortable" data-sort="category_name">CLASSIFICATION</th>
+                                    <th class="sortable" data-sort="assignee_name">ASSIGNED</th>
+                                    <th class="sortable" data-sort="received_at">RECEIVED</th>
+                                    <th class="sortable" data-sort="tat_elapsed_seconds">TAT / AGE</th>
+                                    <th class="sortable" data-sort="sla_status">SLA STATUS</th>
+                                    <th class="sortable" data-sort="status">STATUS</th>
+                                    <th>ACTION</th>
+                                </tr>
+                            </thead>
+                            <tbody id="ticketRows">
+                                <tr>
+                                    <td colspan="10">Loading tickets…</td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </section>
             </div>
         </section>
 
         <footer>
             AHUD TICKET MANAGER
-            <span>STANDALONE SERVICE · AHUD APPLICATION-LAYER INTEGRATION</span>
+            <span>STANDALONE SERVICE · AHUD APPLICATION-LAYER INTEGRATION · TAT MONITORING</span>
         </footer>
     </main>
+
+    <!-- In-dashboard Ticket Detail Drawer -->
+    <div id="drawerBackdrop" class="drawer-backdrop" style="display:none;" aria-hidden="true"></div>
+    <aside id="ticketDrawer" class="ticket-drawer" style="display:none;" role="dialog" aria-modal="true"
+        aria-labelledby="drawerTitle">
+        <div class="drawer-head">
+            <div>
+                <span class="eyebrow" id="drawerTicketId">TICKET</span>
+                <h2 id="drawerTitle">Ticket details</h2>
+            </div>
+            <button id="closeDrawerBtn" class="mini ghost-btn" type="button" aria-label="Close ticket detail drawer">✕
+                Close</button>
+        </div>
+        <div id="drawerBody" class="drawer-body"></div>
+    </aside>
 
     <script src="./static/app.js"></script>
 </body>

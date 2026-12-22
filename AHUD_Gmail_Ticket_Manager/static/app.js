@@ -1,4 +1,5 @@
 const $ = s => document.querySelector(s);
+const $$ = s => Array.from(document.querySelectorAll(s));
 
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({
     "&": "&amp;",
@@ -8,7 +9,27 @@ const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({
     "'": "&#39;"
 }[c]));
 
+const SUMMARY_REVOKE_THRESHOLD_SEC = 2 * 3600;
+const DEFAULT_THRESHOLD_SEC = 5 * 3600;
+const AGEING_RATIO = 0.25;
+const AUTO_REFRESH_MS = 60000;
+const LIVE_TICK_MS = 15000;
+
 let currentUser = null;
+let allTickets = [];
+let activeAhudEmployees = [];
+let pendingTransfers = [];
+let dashboardData = null;
+let serverOffsetMs = 0;
+let activeQuickFilter = "all";
+let sortState = { key: "priority", dir: "asc" };
+let activeDrawerTicketId = null;
+let autoRefreshTimer = null;
+let liveTickTimer = null;
+
+// --------------------------------------------------
+// AUTH & SESSION (EXISTING AHUD MECHANISM)
+// --------------------------------------------------
 
 function getAhudToken() {
     try {
@@ -32,32 +53,33 @@ function getHubUrl() {
 }
 
 function showAuthGate(message) {
-    const grid = $(".grid");
-    const tickets = $(".tickets");
+    const ws = $("#workspace");
     const gate = $("#authGate");
     const syncBtn = $("#syncBtn");
+    const refreshBtn = $("#refreshBtn");
     const pill = $("#userScopePill");
     const backLink = $("#hubBackLink");
 
-    if (grid) grid.style.display = "none";
-    if (tickets) tickets.style.display = "none";
+    if (ws) ws.style.display = "none";
     if (syncBtn) syncBtn.style.display = "none";
+    if (refreshBtn) refreshBtn.style.display = "none";
     if (pill) pill.textContent = "Not signed in";
     if (gate) gate.style.display = "block";
     if (message && $("#authGateMsg")) $("#authGateMsg").textContent = message;
     if (backLink) backLink.href = getHubUrl();
+    stopTimers();
 }
 
 function showWorkspace() {
-    const grid = $(".grid");
-    const tickets = $(".tickets");
+    const ws = $("#workspace");
     const gate = $("#authGate");
     const syncBtn = $("#syncBtn");
+    const refreshBtn = $("#refreshBtn");
 
     if (gate) gate.style.display = "none";
-    if (grid) grid.style.display = "";
-    if (tickets) tickets.style.display = "";
+    if (ws) ws.style.display = "";
     if (syncBtn) syncBtn.style.display = "";
+    if (refreshBtn) refreshBtn.style.display = "";
 }
 
 async function api(path, opts = {}) {
@@ -75,7 +97,7 @@ async function api(path, opts = {}) {
     if (r.status === 401) {
         try {
             localStorage.removeItem("ahud_ticket_token");
-        } catch {}
+        } catch { }
         const errText = await r.text();
         showAuthGate("Your AHUD session expired or is missing. Please open Ticket Manager from TASK-MANAGER-HIS.");
         throw new Error(errText || "Unauthorized");
@@ -85,21 +107,126 @@ async function api(path, opts = {}) {
     return r.json();
 }
 
-function date(v) {
+// --------------------------------------------------
+// FORMATTING & TAT HELPERS
+// --------------------------------------------------
+
+function nowUtcMs() {
+    return Date.now() + serverOffsetMs;
+}
+
+function formatDateTime(v) {
+    if (!v) return "—";
     try {
-        return new Date(v).toLocaleDateString();
+        const dt = new Date(v);
+        if (isNaN(dt.getTime())) return "—";
+        return dt.toLocaleString(undefined, {
+            month: "short",
+            day: "numeric",
+            hour: "2-digit",
+            minute: "2-digit"
+        });
     } catch {
         return "—";
     }
+}
+
+function formatDuration(totalSeconds) {
+    if (totalSeconds === null || totalSeconds === undefined || isNaN(totalSeconds)) return "—";
+    const s = Math.max(0, Math.floor(totalSeconds));
+    const days = Math.floor(s / 86400);
+    const hours = Math.floor((s % 86400) / 3600);
+    const mins = Math.floor((s % 3600) / 60);
+
+    if (days > 0) return `${days}d ${hours}h ${mins}m`;
+    if (hours > 0) return `${hours}h ${mins}m`;
+    if (mins > 0) return `${mins}m`;
+    return `${s}s`;
+}
+
+function shortId(uuid) {
+    return String(uuid || "").slice(0, 8);
+}
+
+function computeClientTat(t) {
+    const isInfo = t.status === "informational" || t.category_key === "information" || t.tat_excluded;
+    if (isInfo) {
+        return {
+            excluded: true,
+            thresholdHours: null,
+            thresholdSec: null,
+            elapsedSec: null,
+            remainingSec: null,
+            overdueBySec: null,
+            stopped: true,
+            slaStatus: "informational",
+            slaLabel: "Excluded (Info)",
+            resolvedWithinSla: null,
+        };
+    }
+
+    const isSR = t.category_key === "summary_revoke";
+    const thresholdSec = isSR ? SUMMARY_REVOKE_THRESHOLD_SEC : DEFAULT_THRESHOLD_SEC;
+    const thresholdHours = isSR ? 2 : 5;
+    const receivedMs = Date.parse(t.received_at);
+
+    if (t.status === "resolved") {
+        // Use server-computed frozen duration when available so TAT remains stopped & persistent.
+        let elapsedSec = t.tat_elapsed_seconds;
+        if (elapsedSec === null || elapsedSec === undefined) {
+            const endMs = Date.parse(t.tat_end_at || t.resolved_at || t.last_message_at || t.received_at);
+            elapsedSec = (!isNaN(receivedMs) && !isNaN(endMs)) ? Math.max(0, Math.floor((endMs - receivedMs) / 1000)) : 0;
+        }
+        const within = elapsedSec <= thresholdSec;
+        return {
+            excluded: false,
+            thresholdHours,
+            thresholdSec,
+            elapsedSec,
+            remainingSec: Math.max(0, thresholdSec - elapsedSec),
+            overdueBySec: Math.max(0, elapsedSec - thresholdSec),
+            stopped: true,
+            slaStatus: "resolved",
+            slaLabel: within ? "Resolved (In SLA)" : "Resolved (Late)",
+            resolvedWithinSla: within,
+        };
+    }
+
+    const elapsedSec = !isNaN(receivedMs)
+        ? Math.max(0, Math.floor((nowUtcMs() - receivedMs) / 1000))
+        : (t.tat_elapsed_seconds || 0);
+    const remainingSec = thresholdSec - elapsedSec;
+    const overdueBySec = Math.max(0, elapsedSec - thresholdSec);
+
+    let slaStatus = "within_sla";
+    let slaLabel = "Within SLA";
+    if (elapsedSec > thresholdSec) {
+        slaStatus = "overdue";
+        slaLabel = "Overdue";
+    } else if (remainingSec <= thresholdSec * AGEING_RATIO) {
+        slaStatus = "ageing";
+        slaLabel = "Ageing";
+    }
+
+    return {
+        excluded: false,
+        thresholdHours,
+        thresholdSec,
+        elapsedSec,
+        remainingSec: Math.max(0, remainingSec),
+        overdueBySec,
+        stopped: false,
+        slaStatus,
+        slaLabel,
+        resolvedWithinSla: null,
+    };
 }
 
 function categoryClass(t) {
     if (t.category_key === "information") {
         return "tag tag-information";
     }
-
     const sender = (t.sender || "").toLowerCase();
-
     if (
         sender.includes("no-reply") ||
         sender.includes("noreply") ||
@@ -108,7 +235,6 @@ function categoryClass(t) {
     ) {
         return "tag tag-noreply";
     }
-
     return "tag";
 }
 
@@ -118,7 +244,16 @@ function initialsFor(name) {
     return (parts[0] || "AH").slice(0, 2).toUpperCase();
 }
 
-let activeAhudEmployees = [];
+function isAssignedToMe(t) {
+    if (!currentUser) return false;
+    const me = [currentUser.username, currentUser.email].filter(Boolean).map(x => String(x).toLowerCase());
+    const aid = String(t.assignee_id || "").toLowerCase();
+    return Boolean(aid) && me.includes(aid);
+}
+
+// --------------------------------------------------
+// DATA LOADING
+// --------------------------------------------------
 
 async function loadTeamCoverage() {
     try {
@@ -128,152 +263,644 @@ async function loadTeamCoverage() {
         );
         activeAhudEmployees = active;
         const dots = $("#teamDots");
-        if (!dots) return;
-        if (!active.length) {
-            dots.innerHTML = "<b>No active HUD assignees</b>";
-            return;
+        if (dots) {
+            if (!active.length) {
+                dots.innerHTML = "<b>No active HUD assignees</b>";
+            } else {
+                const chips = active.slice(0, 4).map(e => `<i title="${esc(e.display_name)}">${esc(initialsFor(e.display_name))}</i>`).join("");
+                dots.innerHTML = `${chips}<b>${active.length} active</b>`;
+            }
         }
-        const chips = active.slice(0, 3).map(e => `<i title="${esc(e.display_name)}">${esc(initialsFor(e.display_name))}</i>`).join("");
-        dots.innerHTML = `${chips}<b>${active.length} active</b>`;
-    } catch {}
+        populateEmployeeFilter();
+    } catch { }
 }
 
-async function load() {
+async function loadPendingTransfers() {
+    if (!currentUser?.is_admin) {
+        pendingTransfers = [];
+        if ($("#transferSection")) $("#transferSection").style.display = "none";
+        return;
+    }
     try {
-        const [d] = await Promise.all([api("api/dashboard"), loadTeamCoverage()]);
-
-        $("#openCount").textContent = d.open;
-        $("#totalCount").textContent = d.total;
-        $("#resolvedCount").textContent = d.resolved;
-        $("#rate").textContent = d.resolution_rate + "%";
-        $("#totalLabel").textContent = d.total + " tickets";
-
-        const total = Math.max(1, d.total);
-
-        $("#openBar").style.width = (d.open / total * 100) + "%";
-        $("#resolvedBar").style.width = (d.resolved / total * 100) + "%";
-
-        $("#categories").innerHTML = d.categories.map(c =>
-            `<div class="catrow">
-                <span>${esc(c.name)}</span>
-                <b>${c.count}</b>
-            </div>`
-        ).join("");
-
-        $("#latest").innerHTML = d.latest.slice(0, 4).map(t =>
-            `<div class="activityitem">
-                ${esc(t.subject)}
-                <small>${esc(t.category_name)} · ${esc(t.status)}</small>
-            </div>`
-        ).join("");
-
-        await loadTickets();
-
-    } catch (e) {
-        console.error(e);
+        const list = await api("api/transfer-requests");
+        pendingTransfers = (Array.isArray(list) ? list : []).filter(r => r.status === "pending");
+        renderPendingTransfers();
+    } catch {
+        pendingTransfers = [];
     }
 }
 
-async function loadTickets() {
-    const q = encodeURIComponent($("#search").value || "");
-    const s = $("#status").value;
+async function load({ silent = false } = {}) {
+    try {
+        const [d, tickets] = await Promise.all([
+            api("api/dashboard"),
+            api("api/tickets?limit=500"),
+            loadTeamCoverage(),
+            loadPendingTransfers(),
+        ]);
 
-    const rows = await api(`api/tickets?status=${s}&q=${q}`);
+        if (d.server_time) {
+            const srvMs = Date.parse(d.server_time);
+            if (!isNaN(srvMs)) serverOffsetMs = srvMs - Date.now();
+        }
 
-    $("#ticketRows").innerHTML = rows.map(t => {
-        const informational = t.status === "informational";
+        dashboardData = d;
+        allTickets = Array.isArray(tickets) ? tickets : [];
+
+        applyRoleVisibility();
+        populateCategoryFilter();
+        renderOverview(d);
+        renderWorkloadTable(d);
+        renderTickets();
+
+        const refEl = $("#lastRefreshed");
+        if (refEl) {
+            refEl.textContent = "Updated " + new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+        }
+
+        if (activeDrawerTicketId) {
+            const updated = allTickets.find(t => t.ticket_uuid === activeDrawerTicketId);
+            if (updated) renderDrawerContent(updated);
+        }
+    } catch (e) {
+        if (!silent) console.error(e);
+    }
+}
+
+function applyRoleVisibility() {
+    const isAdmin = Boolean(currentUser?.is_admin);
+    const workloadSection = $("#workloadSection");
+    const employeeFilter = $("#employeeFilter");
+    const chipUnassigned = $("#chipUnassigned");
+    const unassignedMetricRow = $("#unassignedMetricRow");
+    const infoMetricRow = $("#infoMetricRow");
+    const scopeBadge = $("#scopeBadge");
+    const teamNote = $("#teamCoverageNote");
+
+    if (workloadSection) workloadSection.style.display = isAdmin ? "" : "none";
+    if (employeeFilter) employeeFilter.style.display = isAdmin ? "" : "none";
+    if (chipUnassigned) chipUnassigned.style.display = isAdmin ? "" : "none";
+    if (unassignedMetricRow) unassignedMetricRow.style.display = isAdmin ? "" : "none";
+    if (infoMetricRow) infoMetricRow.style.display = isAdmin ? "" : "none";
+    if (scopeBadge) scopeBadge.textContent = isAdmin ? "ALL TICKETS" : "MY QUEUE";
+    if (teamNote) teamNote.textContent = isAdmin
+        ? "Category-based round robin with admin override"
+        : "Personal view · Assigned to you";
+
+    // Update quick filter label for non-admin users
+    const myOpenBtn = document.querySelector('[data-quick="my_open"]');
+    if (myOpenBtn) myOpenBtn.textContent = isAdmin ? "My Open" : "Open";
+}
+
+function populateCategoryFilter() {
+    const sel = $("#categoryFilter");
+    if (!sel) return;
+    const current = sel.value;
+    const cats = new Map();
+    for (const t of allTickets) {
+        if (t.category_key && !cats.has(t.category_key)) {
+            cats.set(t.category_key, t.category_name || t.category_key);
+        }
+    }
+    const sorted = Array.from(cats.entries()).sort((a, b) => a[1].localeCompare(b[1]));
+    sel.innerHTML = `<option value="all">All categories</option>` +
+        sorted.map(([k, name]) => `<option value="${esc(k)}">${esc(name)}</option>`).join("");
+    if ([...sel.options].some(o => o.value === current)) sel.value = current;
+}
+
+function populateEmployeeFilter() {
+    const sel = $("#employeeFilter");
+    if (!sel || !currentUser?.is_admin) return;
+    const current = sel.value;
+    const opts = [
+        `<option value="all">All employees</option>`,
+        `<option value="__unassigned__">Unassigned</option>`,
+        ...activeAhudEmployees.map(e => `<option value="${esc(e.employee_id)}">${esc(e.display_name)}</option>`),
+    ];
+    sel.innerHTML = opts.join("");
+    if ([...sel.options].some(o => o.value === current)) sel.value = current;
+}
+
+// --------------------------------------------------
+// RENDER OVERVIEW (CONSOLIDATED LEFT CARD)
+// --------------------------------------------------
+
+function renderOverview(d) {
+    $("#openCount").textContent = d.open;
+    $("#totalCount").textContent = d.total;
+    $("#resolvedCount").textContent = d.resolved;
+    $("#rate").textContent = d.resolution_rate + "%";
+    $("#rateLabel").textContent = d.resolution_rate + "% rate";
+    $("#totalLabel").textContent = d.total + " actionable";
+    $("#overdueCount").textContent = d.overdue ?? 0;
+    $("#srOverdueNote").textContent = `${d.summary_revoke_overdue ?? 0} Summary/Revoke`;
+    $("#ageingCount").textContent = d.ageing ?? 0;
+    $("#withinSlaCount").textContent = d.within_sla ?? 0;
+    $("#unassignedCount").textContent = d.unassigned ?? 0;
+    $("#infoCount").textContent = d.informational ?? 0;
+    $("#avgTatValue").textContent = formatDuration(d.avg_tat_seconds);
+
+    if (d.oldest_open_elapsed_seconds !== null && d.oldest_open_elapsed_seconds !== undefined) {
+        $("#oldestOpenValue").textContent = formatDuration(d.oldest_open_elapsed_seconds);
+        $("#oldestOpenValue").title = d.oldest_open_subject || "";
+    } else {
+        $("#oldestOpenValue").textContent = "—";
+        $("#oldestOpenValue").title = "";
+    }
+
+    const total = Math.max(1, d.total);
+    $("#openBar").style.width = ((d.open / total) * 100) + "%";
+    $("#resolvedBar").style.width = ((d.resolved / total) * 100) + "%";
+
+    $("#categories").innerHTML = (d.categories || []).map(c =>
+        `<div class="catrow">
+            <span>${esc(c.name)}</span>
+            <b>${c.count}</b>
+        </div>`
+    ).join("") || `<small class="section-note">No categories yet.</small>`;
+
+    $("#latest").innerHTML = (d.latest || []).slice(0, 4).map(t =>
+        `<div class="activityitem" onclick="openTicketDrawer('${esc(t.ticket_uuid)}')">
+            ${esc(t.subject)}
+            <small>${esc(t.category_name)} · ${esc(t.status === "informational" ? "Information" : t.status)}</small>
+        </div>`
+    ).join("") || `<small class="section-note">No recent activity.</small>`;
+}
+
+// --------------------------------------------------
+// RENDER ADMIN WORKLOAD TABLE
+// --------------------------------------------------
+
+function renderWorkloadTable(d) {
+    if (!currentUser?.is_admin) return;
+    const rowsEl = $("#workloadRows");
+    const avgPill = $("#teamAvgOpenPill");
+    if (!rowsEl) return;
+
+    if (avgPill) avgPill.textContent = `Avg open: ${d.team_avg_open ?? 0}`;
+    const list = Array.isArray(d.employees_workload) ? d.employees_workload : [];
+    const selectedEmp = $("#employeeFilter")?.value || "all";
+
+    if (!list.length) {
+        rowsEl.innerHTML = `<tr><td colspan="8">No employee workload data available.</td></tr>`;
+        return;
+    }
+
+    rowsEl.innerHTML = list.map(emp => {
+        const balanceLabel = emp.employee_id === "__unassigned__"
+            ? "Unassigned"
+            : emp.imbalance_status === "high"
+                ? "High load"
+                : emp.imbalance_status === "low"
+                    ? "Low load"
+                    : "Balanced";
+        const balanceCls = emp.employee_id === "__unassigned__"
+            ? "balance-badge balance-low"
+            : `balance-badge balance-${esc(emp.imbalance_status || "balanced")}`;
+        const isSel = selectedEmp === emp.employee_id ? "is-selected" : "";
+        const oldestTxt = emp.oldest_open_elapsed_seconds !== null && emp.oldest_open_elapsed_seconds !== undefined
+            ? `${formatDuration(emp.oldest_open_elapsed_seconds)}`
+            : "—";
 
         return `
-        <tr>
-            <td>
-                ${esc(t.subject)}
-                <span class="muted">
-                    ${esc(t.sender)} · thread
-                    ${esc(t.provider_thread_id).slice(0, 12)}…
-                </span>
+        <tr class="workload-row ${isSel}" onclick="filterByEmployee('${esc(emp.employee_id)}')" title="Click to filter tickets by ${esc(emp.display_name)}">
+            <td><strong>${esc(emp.display_name)}</strong>${!emp.active && emp.employee_id !== "__unassigned__" ? ` <span class="muted">inactive</span>` : ""}</td>
+            <td><span class="${balanceCls}">${balanceLabel}</span></td>
+            <td>${emp.assigned}</td>
+            <td><b>${emp.open}</b></td>
+            <td>${emp.resolved}</td>
+            <td>${emp.overdue > 0 ? `<span class="tat-overdue-text">● ${emp.overdue}</span>` : "0"}</td>
+            <td>${formatDuration(emp.avg_tat_seconds)}</td>
+            <td title="${esc(emp.oldest_open_subject || "")}">${oldestTxt}</td>
+        </tr>`;
+    }).join("");
+}
+
+window.filterByEmployee = (employeeId) => {
+    const sel = $("#employeeFilter");
+    if (!sel) return;
+    sel.value = (sel.value === employeeId) ? "all" : employeeId;
+    renderWorkloadTable(dashboardData || {});
+    renderTickets();
+};
+
+// --------------------------------------------------
+// RENDER ADMIN PENDING TRANSFER REQUESTS
+// --------------------------------------------------
+
+function renderPendingTransfers() {
+    const sec = $("#transferSection");
+    const listEl = $("#transferList");
+    const countEl = $("#pendingTransferCount");
+    if (!sec || !listEl || !currentUser?.is_admin) return;
+
+    if (!pendingTransfers.length) {
+        sec.style.display = "none";
+        return;
+    }
+
+    sec.style.display = "";
+    if (countEl) countEl.textContent = String(pendingTransfers.length);
+
+    const empName = (id) => {
+        if (!id) return "Unspecified";
+        const found = activeAhudEmployees.find(e => e.employee_id === id);
+        return found ? found.display_name : id;
+    };
+
+    listEl.innerHTML = pendingTransfers.map(tr => `
+        <div class="transfer-item">
+            <div>
+                <b>Ticket ${esc(shortId(tr.ticket_uuid))}</b> · requested by <b>${esc(tr.requester_id)}</b> → <b>${esc(empName(tr.requested_employee_id))}</b>
+                <span class="muted">${esc(tr.reason)}</span>
+            </div>
+            <div class="transfer-actions">
+                <button class="mini" type="button" onclick="openTicketDrawer('${esc(tr.ticket_uuid)}')">View</button>
+                <button class="mini" type="button" onclick="decideTransfer(${tr.id}, 'approve')">Approve</button>
+                <button class="mini btn-danger" type="button" onclick="decideTransfer(${tr.id}, 'reject')">Reject</button>
+            </div>
+        </div>
+    `).join("");
+}
+
+// --------------------------------------------------
+// FILTERING, SORTING & RENDERING TICKET TABLE
+// --------------------------------------------------
+
+function prioritySortCompare(a, b) {
+    // 1. Overdue Summary / Revoke
+    // 2. Other overdue tickets
+    // 3. Open tickets closest to threshold
+    // 4. Oldest open tickets
+    // 5. Resolved tickets
+    // 6. Informational tickets
+    const rank = (t, tat) => {
+        if (tat.excluded) return 5;
+        if (t.status === "resolved") return 4;
+        if (tat.slaStatus === "overdue" && t.category_key === "summary_revoke") return 0;
+        if (tat.slaStatus === "overdue") return 1;
+        if (tat.slaStatus === "ageing") return 2;
+        return 3;
+    };
+
+    const ra = rank(a.t, a.tat);
+    const rb = rank(b.t, b.tat);
+    if (ra !== rb) return ra - rb;
+
+    if (ra === 0 || ra === 1) {
+        // Most overdue first
+        return (b.tat.overdueBySec - a.tat.overdueBySec) || (b.tat.elapsedSec - a.tat.elapsedSec);
+    }
+    if (ra === 2) {
+        // Closest to threshold first
+        return (a.tat.remainingSec - b.tat.remainingSec) || (b.tat.elapsedSec - a.tat.elapsedSec);
+    }
+    if (ra === 3) {
+        // Closest to threshold, then oldest open
+        return (a.tat.remainingSec - b.tat.remainingSec) || (Date.parse(a.t.received_at) - Date.parse(b.t.received_at));
+    }
+    // Resolved or Informational: newest received first
+    return Date.parse(b.t.received_at) - Date.parse(a.t.received_at);
+}
+
+function getFilteredSortedTickets() {
+    const q = ($("#search")?.value || "").trim().toLowerCase();
+    const catFilter = $("#categoryFilter")?.value || "all";
+    const statusFilter = $("#status")?.value || "all";
+    const empFilter = $("#employeeFilter")?.value || "all";
+    const ageingFilter = $("#ageingFilter")?.value || "all";
+
+    let items = allTickets.map(t => ({ t, tat: computeClientTat(t) }));
+
+    // Quick filter
+    if (activeQuickFilter === "my_open") {
+        items = items.filter(({ t }) => {
+            if (t.status !== "open") return false;
+            return currentUser?.is_admin ? isAssignedToMe(t) : true;
+        });
+    } else if (activeQuickFilter === "ageing") {
+        items = items.filter(({ tat }) => tat.slaStatus === "ageing");
+    } else if (activeQuickFilter === "overdue") {
+        items = items.filter(({ tat }) => tat.slaStatus === "overdue");
+    } else if (activeQuickFilter === "unassigned") {
+        items = items.filter(({ t, tat }) => !tat.excluded && t.status === "open" && !t.assignee_id);
+    } else if (activeQuickFilter === "resolved") {
+        items = items.filter(({ t }) => t.status === "resolved");
+    }
+
+    // Dropdown filters
+    if (catFilter !== "all") {
+        items = items.filter(({ t }) => t.category_key === catFilter);
+    }
+    if (statusFilter !== "all") {
+        items = items.filter(({ t }) => t.status === statusFilter);
+    }
+    if (currentUser?.is_admin && empFilter !== "all") {
+        if (empFilter === "__unassigned__") {
+            items = items.filter(({ t }) => !t.assignee_id);
+        } else {
+            items = items.filter(({ t }) => t.assignee_id === empFilter);
+        }
+    }
+    if (ageingFilter !== "all") {
+        if (ageingFilter === "overdue_sr") {
+            items = items.filter(({ t, tat }) => tat.slaStatus === "overdue" && t.category_key === "summary_revoke");
+        } else {
+            items = items.filter(({ tat }) => tat.slaStatus === ageingFilter);
+        }
+    }
+
+    // Text search across ID, subject, sender, thread, assignee, category
+    if (q) {
+        items = items.filter(({ t }) => {
+            const hay = [
+                t.ticket_uuid,
+                t.subject,
+                t.sender,
+                t.provider_thread_id,
+                t.category_name,
+                t.assignee_name,
+            ].join(" ").toLowerCase();
+            return hay.includes(q);
+        });
+    }
+
+    // Sorting
+    const { key, dir } = sortState;
+    const mul = dir === "desc" ? -1 : 1;
+
+    items.sort((a, b) => {
+        if (key === "priority") return prioritySortCompare(a, b);
+        if (key === "received_at") return mul * (Date.parse(a.t.received_at) - Date.parse(b.t.received_at));
+        if (key === "tat_elapsed_seconds") {
+            const va = a.tat.excluded ? -1 : (a.tat.elapsedSec ?? 0);
+            const vb = b.tat.excluded ? -1 : (b.tat.elapsedSec ?? 0);
+            return mul * (va - vb);
+        }
+        if (key === "sla_status") {
+            const order = { overdue: 0, ageing: 1, within_sla: 2, resolved: 3, informational: 4 };
+            return mul * ((order[a.tat.slaStatus] ?? 9) - (order[b.tat.slaStatus] ?? 9));
+        }
+        const sa = String(a.t[key] ?? "").toLowerCase();
+        const sb = String(b.t[key] ?? "").toLowerCase();
+        return mul * sa.localeCompare(sb);
+    });
+
+    return items;
+}
+
+function renderTatCell(tat) {
+    if (tat.excluded) {
+        return `<span class="muted">Excluded (Info)</span>`;
+    }
+    if (tat.stopped) {
+        return `<div class="tat-primary">${formatDuration(tat.elapsedSec)}</div>
+                <span class="muted">Final · ${tat.thresholdHours}h SLA</span>`;
+    }
+    if (tat.slaStatus === "overdue") {
+        return `<div class="tat-primary tat-overdue-text">
+                    <span class="tat-overdue-dot" aria-hidden="true"></span>
+                    <span>${formatDuration(tat.elapsedSec)}</span>
+                </div>
+                <span class="muted tat-overdue-text">+${formatDuration(tat.overdueBySec)} over ${tat.thresholdHours}h</span>`;
+    }
+    if (tat.slaStatus === "ageing") {
+        return `<div class="tat-primary">
+                    <span class="tat-ageing-dot" aria-hidden="true"></span>
+                    <span>${formatDuration(tat.elapsedSec)}</span>
+                </div>
+                <span class="muted">${formatDuration(tat.remainingSec)} left (${tat.thresholdHours}h)</span>`;
+    }
+    return `<div class="tat-primary">${formatDuration(tat.elapsedSec)}</div>
+            <span class="muted">${formatDuration(tat.remainingSec)} left (${tat.thresholdHours}h)</span>`;
+}
+
+function renderSlaBadge(tat) {
+    if (tat.slaStatus === "overdue") {
+        return `<span class="sla-badge sla-overdue" role="status" aria-label="Overdue SLA">● Overdue</span>`;
+    }
+    if (tat.slaStatus === "ageing") {
+        return `<span class="sla-badge sla-ageing" role="status" aria-label="Ageing, near SLA threshold">▲ Ageing</span>`;
+    }
+    if (tat.slaStatus === "within_sla") {
+        return `<span class="sla-badge sla-within_sla" aria-label="Within SLA">Within SLA</span>`;
+    }
+    if (tat.slaStatus === "resolved") {
+        return `<span class="sla-badge sla-resolved" aria-label="${esc(tat.slaLabel)}">${esc(tat.slaLabel)}</span>`;
+    }
+    return `<span class="sla-badge sla-informational" aria-label="Excluded from SLA">Info (N/A)</span>`;
+}
+
+function renderAssigneeCell(t, informational) {
+    if (informational) return "—";
+    if (!currentUser?.is_admin) {
+        return esc(t.assignee_name || t.assignee_id || "Unassigned");
+    }
+    const curId = t.assignee_id || "";
+    const hasCur = activeAhudEmployees.some(e => e.employee_id === curId);
+    const opts = [
+        ...(!curId ? [`<option value="" selected>Unassigned</option>`] : []),
+        ...(curId && !hasCur ? [`<option value="${esc(curId)}" selected>${esc(t.assignee_name || curId)}</option>`] : []),
+        ...activeAhudEmployees.map(e => `<option value="${esc(e.employee_id)}" ${e.employee_id === curId ? "selected" : ""}>${esc(e.display_name)}</option>`),
+    ].join("");
+    return `<select class="owner-select" aria-label="Assign owner for ticket ${esc(shortId(t.ticket_uuid))}" onchange="changeTicketOwner('${esc(t.ticket_uuid)}', this.value)">${opts}</select>`;
+}
+
+function renderTickets() {
+    const items = getFilteredSortedTickets();
+    const countEl = $("#visibleTicketCount");
+    if (countEl) countEl.textContent = String(items.length);
+
+    // Update header sort indicators
+    $$(".ticket-table th.sortable").forEach(th => {
+        th.classList.remove("sort-asc", "sort-desc");
+        if (th.dataset.sort === sortState.key) {
+            th.classList.add(sortState.dir === "desc" ? "sort-desc" : "sort-asc");
+        }
+    });
+
+    $("#ticketRows").innerHTML = items.map(({ t, tat }) => {
+        const informational = t.status === "informational";
+        const rowCls = tat.slaStatus === "overdue"
+            ? "ticket-row-overdue"
+            : tat.slaStatus === "ageing"
+                ? "ticket-row-ageing"
+                : "";
+
+        return `
+        <tr class="${rowCls}">
+            <td class="id-cell" title="${esc(t.ticket_uuid)}">
+                <button class="subject-link" type="button" onclick="openTicketDrawer('${esc(t.ticket_uuid)}')">${esc(shortId(t.ticket_uuid))}</button>
+                <span class="muted">th:${esc(t.provider_thread_id).slice(0, 10)}</span>
             </td>
-
-            <td>
-                <span class="${categoryClass(t)}">
-                    ${esc(t.category_name)}
-                </span>
+            <td class="subject-cell">
+                <button class="subject-link" type="button" onclick="openTicketDrawer('${esc(t.ticket_uuid)}')">${esc(t.subject)}</button>
             </td>
-
-            <td>${informational ? "—" : (() => {
-                const curId = t.assignee_id || "";
-                const hasCur = activeAhudEmployees.some(e => e.employee_id === curId);
-                const opts = [
-                    ...(!curId ? [`<option value="" selected>Unassigned</option>`] : []),
-                    ...(curId && !hasCur ? [`<option value="${esc(curId)}" selected>${esc(t.assignee_name || curId)}</option>`] : []),
-                    ...activeAhudEmployees.map(e => `<option value="${esc(e.employee_id)}" ${e.employee_id === curId ? "selected" : ""}>${esc(e.display_name)}</option>`),
-                ].join("");
-                return `<select class="owner-select" style="max-width:170px;padding:4px 8px;border-radius:8px;border:1px solid rgba(0,0,0,0.16);background:#fff;font-size:0.82rem;font-weight:600;cursor:pointer;" onchange="changeTicketOwner('${t.ticket_uuid}', this.value)">${opts}</select>`;
-            })()}</td>
-
-            <td>${date(t.received_at)}</td>
-
+            <td class="sender-cell" title="${esc(t.sender)}">${esc(t.sender)}</td>
             <td>
-                <span class="status ${esc(t.status)}">
-                    ${informational ? "Information" : esc(t.status)}
-                </span>
-                ${t.status === "resolved" && t.resolved_by_email
-                    ? `<span class="muted">by ${esc(t.resolved_by_email)}</span>`
-                    : ""}
+                <span class="${categoryClass(t)}">${esc(t.category_name)}</span>
             </td>
-
+            <td>${renderAssigneeCell(t, informational)}</td>
+            <td class="id-cell">${formatDateTime(t.received_at)}</td>
+            <td class="tat-cell">${renderTatCell(tat)}</td>
+            <td>${renderSlaBadge(tat)}</td>
             <td>
-                ${informational
-                ? '<span class="no-action">No action required</span>'
-                : `<button class="mini"
-                        onclick="toggleStatus('${t.ticket_uuid}','${t.status}')">
-                        ${t.status === "open" ? "Resolve" : "Reopen"}
-                       </button>`
+                <span class="status ${esc(t.status)}">${informational ? "Information" : esc(t.status)}</span>
+                ${t.status === "resolved" && t.resolved_by_email ? `<span class="muted">by ${esc(t.resolved_by_email)}</span>` : ""}
+            </td>
+            <td>
+                <div class="action-group">
+                    <button class="mini ghost-btn" type="button" onclick="openTicketDrawer('${esc(t.ticket_uuid)}')">Details</button>
+                    ${informational
+                ? `<span class="no-action">Info only</span>`
+                : `<button class="mini" type="button" onclick="toggleStatus('${esc(t.ticket_uuid)}','${esc(t.status)}')">${t.status === "open" ? "Resolve" : "Reopen"}</button>`
             }
+                </div>
             </td>
         </tr>`;
     }).join("") || `
-        <tr><td colspan="6">No tickets match these filters.</td></tr>
+        <tr><td colspan="10">No tickets match these filters.</td></tr>
     `;
 }
 
-(function syncAhudSessionFromUrl() {
-    try {
-        const params = new URLSearchParams(window.location.search);
-        const email = (params.get("ahud_email") || "").trim();
-        const name = (params.get("ahud_name") || "").trim();
-        const token = (params.get("ahud_token") || "").trim();
-        const apiUrl = (params.get("ahud_api") || "").trim();
-        if (email) localStorage.setItem("ahud_ticket_user_email", email);
-        if (name) localStorage.setItem("ahud_ticket_user_name", name);
-        if (token) localStorage.setItem("ahud_ticket_token", token);
-        if (apiUrl) localStorage.setItem("ahud_ticket_api", apiUrl);
+// --------------------------------------------------
+// TICKET DETAIL DRAWER
+// --------------------------------------------------
 
-        if (token || email || name || apiUrl) {
-            ["ahud_email", "ahud_name", "ahud_token", "ahud_api"].forEach(k => params.delete(k));
-            const cleanQs = params.toString();
-            const cleanUrl = `${window.location.pathname}${cleanQs ? "?" + cleanQs : ""}`;
-            window.history.replaceState({}, "", cleanUrl);
+window.openTicketDrawer = async (ticketUuid) => {
+    activeDrawerTicketId = ticketUuid;
+    const drawer = $("#ticketDrawer");
+    const backdrop = $("#drawerBackdrop");
+    if (drawer) drawer.style.display = "flex";
+    if (backdrop) backdrop.style.display = "block";
+
+    const cached = allTickets.find(t => t.ticket_uuid === ticketUuid);
+    if (cached) renderDrawerContent(cached);
+
+    try {
+        const fresh = await api(`api/tickets/${ticketUuid}`);
+        renderDrawerContent(fresh);
+    } catch (e) {
+        if (!cached) {
+            $("#drawerBody").innerHTML = `<div class="drawer-card">Failed to load ticket: ${esc(e.message)}</div>`;
         }
-    } catch {}
-})();
+    }
+};
 
-async function syncAhudEmployees() {
-    try {
-        const token = getAhudToken();
-        const apiUrl = (localStorage.getItem("ahud_ticket_api") || "").trim().replace(/\/$/, "");
-        if (!token || !apiUrl) return;
-        const r = await fetch(`${apiUrl}/auth/users`, {
-            headers: { Authorization: `Bearer ${token}` }
-        });
-        if (!r.ok) return;
-        const users = await r.json();
-        if (!Array.isArray(users) || users.length === 0) return;
-        await api("api/employees/sync-ahud", {
-            method: "POST",
-            body: JSON.stringify({ users })
-        });
-    } catch {}
+function closeTicketDrawer() {
+    activeDrawerTicketId = null;
+    if ($("#ticketDrawer")) $("#ticketDrawer").style.display = "none";
+    if ($("#drawerBackdrop")) $("#drawerBackdrop").style.display = "none";
 }
+
+function renderDrawerContent(t) {
+    const tat = computeClientTat(t);
+    const informational = t.status === "informational";
+    const emailData = t.email_data || {};
+    const bodyText = emailData.body || emailData.snippet || "No email body available.";
+    const history = Array.isArray(emailData.message_history) ? emailData.message_history : [];
+    const ticketTransfers = pendingTransfers.filter(tr => tr.ticket_uuid === t.ticket_uuid);
+
+    $("#drawerTicketId").textContent = `TICKET · ${shortId(t.ticket_uuid)} · THREAD ${String(t.provider_thread_id || "").slice(0, 12)}`;
+    $("#drawerTitle").textContent = t.subject || "(No subject)";
+
+    const ownerOptions = activeAhudEmployees.map(e =>
+        `<option value="${esc(e.employee_id)}" ${e.employee_id === t.assignee_id ? "selected" : ""}>${esc(e.display_name)}</option>`
+    ).join("");
+
+    const transferOptions = `<option value="">Any active employee (admin decides)</option>` +
+        activeAhudEmployees.map(e => `<option value="${esc(e.employee_id)}">${esc(e.display_name)}</option>`).join("");
+
+    $("#drawerBody").innerHTML = `
+        <div class="drawer-card">
+            <h4>Metadata &amp; SLA</h4>
+            <div class="meta-grid">
+                <div><label>Classification</label><span class="${categoryClass(t)}">${esc(t.category_name)}</span></div>
+                <div><label>Status</label><span class="status ${esc(t.status)}">${informational ? "Information" : esc(t.status)}</span></div>
+                <div><label>Sender</label><span>${esc(t.sender)}</span></div>
+                <div><label>Assigned to</label><span>${informational ? "—" : esc(t.assignee_name || "Unassigned")}</span></div>
+                <div><label>Received at</label><span>${formatDateTime(t.received_at)}</span></div>
+                <div><label>Last message</label><span>${formatDateTime(t.last_message_at)}</span></div>
+                <div><label>TAT / Age</label><span>${tat.excluded ? "Excluded (Info)" : formatDuration(tat.elapsedSec)}</span></div>
+                <div><label>SLA Status</label>${renderSlaBadge(tat)}</div>
+                ${tat.excluded ? "" : `<div><label>Threshold</label><span>${tat.thresholdHours} hours</span></div>`}
+                ${!tat.excluded && !tat.stopped ? `<div><label>${tat.slaStatus === "overdue" ? "Overdue by" : "Remaining"}</label><span class="${tat.slaStatus === "overdue" ? "tat-overdue-text" : ""}">${formatDuration(tat.slaStatus === "overdue" ? tat.overdueBySec : tat.remainingSec)}</span></div>` : ""}
+                ${t.resolved_at ? `<div><label>Resolved at</label><span>${formatDateTime(t.resolved_at)}</span></div>` : ""}
+                ${t.resolved_by_email ? `<div><label>Resolved by</label><span>${esc(t.resolved_by_email)}</span></div>` : ""}
+                <div><label>Resolution mode</label><span>${esc(t.resolution_mode)}</span></div>
+                <div><label>Ticket UUID</label><span style="font-size:10.5px;word-break:break-all;">${esc(t.ticket_uuid)}</span></div>
+            </div>
+            ${t.auto_resolution_reason ? `<p class="section-note"><b>Auto-resolution:</b> ${esc(t.auto_resolution_reason)}</p>` : ""}
+        </div>
+
+        ${!informational ? `
+        <div class="drawer-card">
+            <h4>Actions</h4>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:${currentUser?.is_admin ? "12px" : "0"};">
+                <button class="mini" type="button" onclick="toggleStatus('${esc(t.ticket_uuid)}','${esc(t.status)}')">
+                    ${t.status === "open" ? "Mark Resolved" : "Reopen Ticket"}
+                </button>
+            </div>
+            ${currentUser?.is_admin ? `
+            <div class="drawer-form">
+                <label class="muted">Admin Reassign Employee (TAT persists from original received time)</label>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                    <select id="drawerAssigneeSelect" style="flex:1;min-width:180px;">${ownerOptions}</select>
+                    <button class="mini" type="button" onclick="reassignFromDrawer('${esc(t.ticket_uuid)}')">Reassign</button>
+                </div>
+            </div>` : `
+            <form class="drawer-form" style="margin-top:12px;" onsubmit="submitTransferRequest(event, '${esc(t.ticket_uuid)}')">
+                <label class="muted">Request transfer (requires admin approval)</label>
+                <select id="transferTargetSelect">${transferOptions}</select>
+                <textarea id="transferReasonInput" rows="2" minlength="3" required placeholder="Reason for transfer request…"></textarea>
+                <button class="mini" type="submit" style="align-self:flex-start;">Submit transfer request</button>
+            </form>`}
+        </div>` : ""}
+
+        ${currentUser?.is_admin && ticketTransfers.length ? `
+        <div class="drawer-card">
+            <h4>Pending Transfer Requests (${ticketTransfers.length})</h4>
+            ${ticketTransfers.map(tr => `
+                <div class="transfer-item" style="margin-bottom:6px;">
+                    <div>
+                        <b>${esc(tr.requester_id)}</b> → <b>${esc(tr.requested_employee_id || "Unspecified")}</b>
+                        <span class="muted">${esc(tr.reason)}</span>
+                    </div>
+                    <div class="transfer-actions">
+                        <button class="mini" type="button" onclick="decideTransfer(${tr.id}, 'approve')">Approve</button>
+                        <button class="mini btn-danger" type="button" onclick="decideTransfer(${tr.id}, 'reject')">Reject</button>
+                    </div>
+                </div>
+            `).join("")}
+        </div>` : ""}
+
+        <div class="drawer-card">
+            <h4>Original Message</h4>
+            <div class="email-body-box">${esc(bodyText)}</div>
+        </div>
+
+        ${t.last_reply_excerpt ? `
+        <div class="drawer-card">
+            <h4>Latest Reply Excerpt</h4>
+            <div class="email-body-box">${esc(t.last_reply_excerpt)}</div>
+        </div>` : ""}
+
+        ${history.length ? `
+        <div class="drawer-card">
+            <h4>Thread Replies (${history.length})</h4>
+            ${history.slice().reverse().map(m => `
+                <div style="border-top:1px solid var(--line);padding:8px 0;font-size:11.5px;">
+                    <b>${esc(m.from || "Unknown")}</b> <span class="muted" style="display:inline;">· ${formatDateTime(m.date)}</span>
+                    <div class="email-body-box" style="margin-top:4px;max-height:120px;">${esc(m.body || m.snippet || "")}</div>
+                </div>
+            `).join("")}
+        </div>` : ""}
+    `;
+}
+
+// --------------------------------------------------
+// EXISTING ACTIONS (PRESERVED)
+// --------------------------------------------------
 
 window.changeTicketOwner = async (id, employeeId) => {
     if (!employeeId) return;
@@ -293,6 +920,12 @@ window.changeTicketOwner = async (id, employeeId) => {
     }
 };
 
+window.reassignFromDrawer = async (id) => {
+    const sel = $("#drawerAssigneeSelect");
+    if (!sel || !sel.value) return;
+    await window.changeTicketOwner(id, sel.value);
+};
+
 window.toggleStatus = async (id, status) => {
     const actorEmail = getAhudSessionEmail();
     if (!actorEmail) {
@@ -300,18 +933,137 @@ window.toggleStatus = async (id, status) => {
         return;
     }
 
-    await api(`api/tickets/${id}/status`, {
-        method: "PATCH",
-        body: JSON.stringify({
-            status: status === "open" ? "resolved" : "open",
-            actor_id: currentUser?.username || actorEmail,
-            resolved_by_email: actorEmail,
-            reason: "Updated from dashboard"
-        })
-    });
-
-    await load();
+    try {
+        await api(`api/tickets/${id}/status`, {
+            method: "PATCH",
+            body: JSON.stringify({
+                status: status === "open" ? "resolved" : "open",
+                actor_id: currentUser?.username || actorEmail,
+                resolved_by_email: actorEmail,
+                reason: "Updated from dashboard"
+            })
+        });
+        await load();
+    } catch (e) {
+        alert("Failed to update status: " + (e?.message || e));
+    }
 };
+
+window.submitTransferRequest = async (ev, ticketUuid) => {
+    ev.preventDefault();
+    const target = ($("#transferTargetSelect")?.value || "").trim() || null;
+    const reason = ($("#transferReasonInput")?.value || "").trim();
+    if (reason.length < 3) {
+        alert("Please provide a reason (at least 3 characters).");
+        return;
+    }
+    try {
+        await api(`api/tickets/${ticketUuid}/transfer-requests`, {
+            method: "POST",
+            body: JSON.stringify({
+                requester_id: currentUser?.username || getAhudSessionEmail(),
+                requested_employee_id: target,
+                reason
+            })
+        });
+        alert("Transfer request submitted for admin approval.");
+        if ($("#transferReasonInput")) $("#transferReasonInput").value = "";
+        await load();
+    } catch (e) {
+        alert("Failed to submit transfer request: " + (e?.message || e));
+    }
+};
+
+window.decideTransfer = async (requestId, decision) => {
+    const note = prompt(`Optional note to ${decision} transfer request #${requestId}:`, "") || "";
+    try {
+        await api(`api/transfer-requests/${requestId}/decision`, {
+            method: "POST",
+            body: JSON.stringify({
+                admin_id: currentUser?.username || getAhudSessionEmail() || "admin",
+                decision,
+                note
+            })
+        });
+        await load();
+    } catch (e) {
+        alert(`Failed to ${decision} transfer: ` + (e?.message || e));
+    }
+};
+
+// --------------------------------------------------
+// SESSION SYNC FROM AHUD URL
+// --------------------------------------------------
+
+(function syncAhudSessionFromUrl() {
+    try {
+        const params = new URLSearchParams(window.location.search);
+        const email = (params.get("ahud_email") || "").trim();
+        const name = (params.get("ahud_name") || "").trim();
+        const token = (params.get("ahud_token") || "").trim();
+        const apiUrl = (params.get("ahud_api") || "").trim();
+        if (email) localStorage.setItem("ahud_ticket_user_email", email);
+        if (name) localStorage.setItem("ahud_ticket_user_name", name);
+        if (token) localStorage.setItem("ahud_ticket_token", token);
+        if (apiUrl) localStorage.setItem("ahud_ticket_api", apiUrl);
+
+        if (token || email || name || apiUrl) {
+            ["ahud_email", "ahud_name", "ahud_token", "ahud_api"].forEach(k => params.delete(k));
+            const cleanQs = params.toString();
+            const cleanUrl = `${window.location.pathname}${cleanQs ? "?" + cleanQs : ""}`;
+            window.history.replaceState({}, "", cleanUrl);
+        }
+    } catch { }
+})();
+
+async function syncAhudEmployees() {
+    try {
+        const token = getAhudToken();
+        const apiUrl = (localStorage.getItem("ahud_ticket_api") || "").trim().replace(/\/$/, "");
+        if (!token || !apiUrl) return;
+        const r = await fetch(`${apiUrl}/auth/users`, {
+            headers: { Authorization: `Bearer ${token}` }
+        });
+        if (!r.ok) return;
+        const users = await r.json();
+        if (!Array.isArray(users) || users.length === 0) return;
+        await api("api/employees/sync-ahud", {
+            method: "POST",
+            body: JSON.stringify({ users })
+        });
+    } catch { }
+}
+
+// --------------------------------------------------
+// TIMERS & EVENT WIRING
+// --------------------------------------------------
+
+function startTimers() {
+    stopTimers();
+    autoRefreshTimer = setInterval(() => {
+        if (!document.hidden) load({ silent: true });
+    }, AUTO_REFRESH_MS);
+    liveTickTimer = setInterval(() => {
+        if (!document.hidden && allTickets.length) {
+            renderTickets();
+            if (activeDrawerTicketId) {
+                const t = allTickets.find(x => x.ticket_uuid === activeDrawerTicketId);
+                if (t) renderDrawerContent(t);
+            }
+        }
+    }, LIVE_TICK_MS);
+}
+
+function stopTimers() {
+    if (autoRefreshTimer) {
+        clearInterval(autoRefreshTimer);
+        autoRefreshTimer = null;
+    }
+    if (liveTickTimer) {
+        clearInterval(liveTickTimer);
+        liveTickTimer = null;
+    }
+}
 
 $("#syncBtn").onclick = async () => {
     const b = $("#syncBtn");
@@ -332,18 +1084,100 @@ $("#syncBtn").onclick = async () => {
         );
 
         await load();
-
     } catch (e) {
         alert("Gmail sync failed: " + e.message);
-
     } finally {
         b.disabled = false;
         b.textContent = "Sync inbox ↗";
     }
 };
 
-$("#search").addEventListener("input", loadTickets);
-$("#status").addEventListener("change", loadTickets);
+$("#refreshBtn").onclick = () => load();
+
+$("#toggleWorkloadBtn")?.addEventListener("click", () => {
+    const body = $("#workloadBody");
+    const btn = $("#toggleWorkloadBtn");
+    if (!body || !btn) return;
+    const hidden = body.style.display === "none";
+    body.style.display = hidden ? "" : "none";
+    btn.textContent = hidden ? "Collapse" : "Expand";
+});
+
+$("#toggleTransfersBtn")?.addEventListener("click", () => {
+    const body = $("#transferList");
+    const btn = $("#toggleTransfersBtn");
+    if (!body || !btn) return;
+    const hidden = body.style.display === "none";
+    body.style.display = hidden ? "" : "none";
+    btn.textContent = hidden ? "Hide" : "Show";
+});
+
+$$(".quick-filters .chip").forEach(btn => {
+    btn.addEventListener("click", () => {
+        $$(".quick-filters .chip").forEach(c => c.classList.remove("active"));
+        btn.classList.add("active");
+        activeQuickFilter = btn.dataset.quick || "all";
+        renderTickets();
+    });
+});
+
+["#search", "#categoryFilter", "#status", "#employeeFilter", "#ageingFilter"].forEach(sel => {
+    const el = $(sel);
+    if (!el) return;
+    el.addEventListener(sel === "#search" ? "input" : "change", () => {
+        if (sel === "#employeeFilter" && dashboardData) renderWorkloadTable(dashboardData);
+        renderTickets();
+    });
+});
+
+$("#sortSelect")?.addEventListener("change", (e) => {
+    const v = e.target.value;
+    const map = {
+        priority: { key: "priority", dir: "asc" },
+        received_desc: { key: "received_at", dir: "desc" },
+        received_asc: { key: "received_at", dir: "asc" },
+        tat_desc: { key: "tat_elapsed_seconds", dir: "desc" },
+        tat_asc: { key: "tat_elapsed_seconds", dir: "asc" },
+        category: { key: "category_name", dir: "asc" },
+        assignee: { key: "assignee_name", dir: "asc" },
+        status: { key: "status", dir: "asc" },
+    };
+    sortState = map[v] || { key: "priority", dir: "asc" };
+    renderTickets();
+});
+
+$$(".ticket-table th.sortable").forEach(th => {
+    th.addEventListener("click", () => {
+        const key = th.dataset.sort;
+        if (!key) return;
+        if (sortState.key === key) {
+            sortState.dir = sortState.dir === "asc" ? "desc" : "asc";
+        } else {
+            sortState = { key, dir: key === "received_at" || key === "tat_elapsed_seconds" ? "desc" : "asc" };
+        }
+        renderTickets();
+    });
+});
+
+$("#resetFiltersBtn")?.addEventListener("click", () => {
+    activeQuickFilter = "all";
+    $$(".quick-filters .chip").forEach(c => c.classList.toggle("active", c.dataset.quick === "all"));
+    if ($("#search")) $("#search").value = "";
+    if ($("#categoryFilter")) $("#categoryFilter").value = "all";
+    if ($("#status")) $("#status").value = "all";
+    if ($("#employeeFilter")) $("#employeeFilter").value = "all";
+    if ($("#ageingFilter")) $("#ageingFilter").value = "all";
+    if ($("#sortSelect")) $("#sortSelect").value = "priority";
+    sortState = { key: "priority", dir: "asc" };
+    if (dashboardData) renderWorkloadTable(dashboardData);
+    renderTickets();
+});
+
+$("#closeDrawerBtn")?.addEventListener("click", closeTicketDrawer);
+$("#drawerBackdrop")?.addEventListener("click", closeTicketDrawer);
+document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && activeDrawerTicketId) closeTicketDrawer();
+});
 
 async function init() {
     const backBtn = $("#backToAhudBtn");
@@ -365,6 +1199,7 @@ async function init() {
         showWorkspace();
         await syncAhudEmployees();
         await load();
+        startTimers();
     } catch (e) {
         console.error(e);
     }
