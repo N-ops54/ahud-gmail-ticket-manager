@@ -54,22 +54,22 @@
                 <div class="overview-section">
                     <div class="cardhead">Queue summary <span id="scopeBadge">—</span></div>
                     <div class="kpi-grid">
-                        <div class="kpi-box kpi-open">
+                        <div class="kpi-box kpi-open" data-filter-kpi="open">
                             <span class="kpi-label">Open tickets</span>
                             <strong id="openCount">—</strong>
                             <small>Needs attention</small>
                         </div>
-                        <div class="kpi-box kpi-overdue">
+                        <div class="kpi-box kpi-overdue" data-filter-kpi="overdue">
                             <span class="kpi-label">Overdue SLA</span>
                             <strong id="overdueCount">—</strong>
                             <small id="srOverdueNote">0 Summary/Revoke</small>
                         </div>
-                        <div class="kpi-box">
+                        <div class="kpi-box" data-filter-kpi="ageing">
                             <span class="kpi-label">Ageing</span>
                             <strong id="ageingCount">—</strong>
                             <small>Near threshold</small>
                         </div>
-                        <div class="kpi-box">
+                        <div class="kpi-box" data-filter-kpi="resolved">
                             <span class="kpi-label">Resolved</span>
                             <strong id="resolvedCount">—</strong>
                             <small id="rateLabel">0% rate</small>

@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 from uuid import UUID
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
 from fastapi import (
     FastAPI,
@@ -179,9 +179,14 @@ def _avg_or_none(values: list[int]) -> int | None:
 # TICKET SERIALIZATION
 # --------------------------------------------------
 
+def _overdue_cutoff() -> datetime:
+    return datetime.now(timezone.utc) - timedelta(hours=settings.overdue_hours)
+
+
 def ticket_dict(t, db, now: datetime | None = None):
     emp = db.get(Employee, t.assignee_id) if t.assignee_id else None
     tat = compute_tat_metrics(t, now=now)
+    is_overdue = tat["sla_status"] == "overdue"
 
     return {
         "ticket_uuid": str(t.ticket_uuid),
@@ -194,6 +199,7 @@ def ticket_dict(t, db, now: datetime | None = None):
         "category_key": t.category_key,
         "category_name": t.category_name,
         "status": t.status,
+        "is_overdue": is_overdue,
         "resolution_mode": t.resolution_mode,
         "assignee_id": t.assignee_id,
         "assignee_name": emp.display_name if emp else "Unassigned",
@@ -306,6 +312,7 @@ def dashboard(
     ).all()
 
     total = 0
+    assigned_count = 0
     open_count = 0
     resolved = 0
     informational_count = 0
@@ -327,6 +334,8 @@ def dashboard(
             continue
 
         total += 1
+        if t.assignee_id:
+            assigned_count += 1
         if t.status == "open":
             open_count += 1
             if not t.assignee_id:
@@ -481,10 +490,12 @@ def dashboard(
 
     return {
         "total": total,
+        "assigned": assigned_count,
         "open": open_count,
         "resolved": resolved,
         "informational": informational_count if current_user.is_admin else 0,
         "overdue": overdue_count,
+        "overdue_hours": settings.overdue_hours,
         "ageing": ageing_count,
         "within_sla": within_sla_count,
         "unassigned": unassigned_count,
@@ -531,7 +542,17 @@ def list_tickets(
     elif assignee != "all":
         stmt = stmt.where(Ticket.assignee_id == assignee)
 
-    if status != "all":
+    if status == "assigned":
+        stmt = stmt.where(
+            Ticket.status != "informational",
+            Ticket.assignee_id.is_not(None),
+        )
+    elif status == "overdue":
+        stmt = stmt.where(
+            Ticket.status == "open",
+            Ticket.received_at < _overdue_cutoff(),
+        )
+    elif status != "all":
         stmt = stmt.where(Ticket.status == status)
 
     if category != "all":

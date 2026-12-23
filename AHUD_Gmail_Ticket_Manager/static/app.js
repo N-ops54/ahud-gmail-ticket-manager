@@ -1092,6 +1092,47 @@ $("#syncBtn").onclick = async () => {
     }
 };
 
+function setupKpiJumpFilters() {
+    $$("[data-filter-kpi]").forEach(node => {
+        const mode = node.getAttribute("data-filter-kpi");
+        node.classList.add("admin-clickable");
+        node.title = `Jump to ${mode} tickets`;
+        node.onclick = () => {
+            if ($("#search")) $("#search").value = "";
+            if ($("#categoryFilter")) $("#categoryFilter").value = "all";
+            if ($("#employeeFilter")) $("#employeeFilter").value = "all";
+            if ($("#ageingFilter")) $("#ageingFilter").value = "all";
+
+            if (mode === "open") {
+                activeQuickFilter = "all";
+                if ($("#status")) $("#status").value = "open";
+            } else if (mode === "overdue" || mode === "ageing" || mode === "resolved") {
+                activeQuickFilter = mode;
+                if ($("#status")) $("#status").value = "all";
+            } else {
+                activeQuickFilter = "all";
+                if ($("#status")) $("#status").value = "all";
+            }
+
+            $$(".quick-filters .chip").forEach(c =>
+                c.classList.toggle("active", (c.dataset.quick || "all") === activeQuickFilter)
+            );
+            $$("[data-filter-kpi]").forEach(n =>
+                n.classList.toggle("active-filter", n === node)
+            );
+
+            renderTickets();
+            const ticketsSection = $(".tickets");
+            if (ticketsSection) {
+                ticketsSection.scrollIntoView({ behavior: "smooth", block: "start" });
+                ticketsSection.classList.remove("jump-highlight");
+                void ticketsSection.offsetWidth;
+                ticketsSection.classList.add("jump-highlight");
+            }
+        };
+    });
+}
+
 $("#refreshBtn").onclick = () => load();
 
 $("#toggleWorkloadBtn")?.addEventListener("click", () => {
@@ -1117,6 +1158,9 @@ $$(".quick-filters .chip").forEach(btn => {
         $$(".quick-filters .chip").forEach(c => c.classList.remove("active"));
         btn.classList.add("active");
         activeQuickFilter = btn.dataset.quick || "all";
+        $$("[data-filter-kpi]").forEach(n =>
+            n.classList.toggle("active-filter", n.getAttribute("data-filter-kpi") === activeQuickFilter)
+        );
         renderTickets();
     });
 });
@@ -1162,6 +1206,7 @@ $$(".ticket-table th.sortable").forEach(th => {
 $("#resetFiltersBtn")?.addEventListener("click", () => {
     activeQuickFilter = "all";
     $$(".quick-filters .chip").forEach(c => c.classList.toggle("active", c.dataset.quick === "all"));
+    $$("[data-filter-kpi]").forEach(n => n.classList.remove("active-filter"));
     if ($("#search")) $("#search").value = "";
     if ($("#categoryFilter")) $("#categoryFilter").value = "all";
     if ($("#status")) $("#status").value = "all";
@@ -1178,6 +1223,8 @@ $("#drawerBackdrop")?.addEventListener("click", closeTicketDrawer);
 document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && activeDrawerTicketId) closeTicketDrawer();
 });
+
+setupKpiJumpFilters();
 
 async function init() {
     const backBtn = $("#backToAhudBtn");
@@ -1197,6 +1244,7 @@ async function init() {
                 : `${currentUser.username} · My Assigned Tickets`;
         }
         showWorkspace();
+        setupAdminMetricFilters();
         await syncAhudEmployees();
         await load();
         startTimers();
