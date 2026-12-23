@@ -372,10 +372,23 @@ function populateEmployeeFilter() {
     const sel = $("#employeeFilter");
     if (!sel || !currentUser?.is_admin) return;
     const current = sel.value;
+    const seen = new Set(["all", "__unassigned__"]);
+    const empOpts = [];
+    for (const e of activeAhudEmployees) {
+        if (!e?.employee_id || seen.has(e.employee_id)) continue;
+        seen.add(e.employee_id);
+        empOpts.push(`<option value="${esc(e.employee_id)}">${esc(e.display_name)}</option>`);
+    }
+    const workloadList = Array.isArray(dashboardData?.employees_workload) ? dashboardData.employees_workload : [];
+    for (const w of workloadList) {
+        if (!w?.employee_id || seen.has(w.employee_id)) continue;
+        seen.add(w.employee_id);
+        empOpts.push(`<option value="${esc(w.employee_id)}">${esc(w.display_name || w.employee_id)}</option>`);
+    }
     const opts = [
         `<option value="all">All employees</option>`,
         `<option value="__unassigned__">Unassigned</option>`,
-        ...activeAhudEmployees.map(e => `<option value="${esc(e.employee_id)}">${esc(e.display_name)}</option>`),
+        ...empOpts,
     ];
     sel.innerHTML = opts.join("");
     if ([...sel.options].some(o => o.value === current)) sel.value = current;
@@ -458,6 +471,12 @@ function renderWorkloadTable(d) {
             ? "balance-badge balance-low"
             : `balance-badge balance-${esc(emp.imbalance_status || "balanced")}`;
         const isSel = selectedEmp === emp.employee_id ? "is-selected" : "";
+        const curStatus = $("#status")?.value || "all";
+        const curAgeing = $("#ageingFilter")?.value || "all";
+        const isAssignedActive = isSel && curStatus === "all" && curAgeing === "all";
+        const isOpenActive = isSel && curStatus === "open" && curAgeing === "all";
+        const isResolvedActive = isSel && curStatus === "resolved" && curAgeing === "all";
+        const isOverdueActive = isSel && curStatus === "open" && curAgeing === "overdue";
         const oldestTxt = emp.oldest_open_elapsed_seconds !== null && emp.oldest_open_elapsed_seconds !== undefined
             ? `${formatDuration(emp.oldest_open_elapsed_seconds)}`
             : "—";
@@ -466,22 +485,81 @@ function renderWorkloadTable(d) {
         <tr class="workload-row ${isSel}" onclick="filterByEmployee('${esc(emp.employee_id)}')" title="Click to filter tickets by ${esc(emp.display_name)}">
             <td><strong>${esc(emp.display_name)}</strong>${!emp.active && emp.employee_id !== "__unassigned__" ? ` <span class="muted">inactive</span>` : ""}</td>
             <td><span class="${balanceCls}">${balanceLabel}</span></td>
-            <td>${emp.assigned}</td>
-            <td><b>${emp.open}</b></td>
-            <td>${emp.resolved}</td>
-            <td>${emp.overdue > 0 ? `<span class="tat-overdue-text">● ${emp.overdue}</span>` : "0"}</td>
+            <td><button type="button" class="workload-count-btn ${isAssignedActive ? "is-active" : ""}" onclick="filterByEmployeeMetric(event, '${esc(emp.employee_id)}', '${esc(emp.display_name)}', 'assigned')" title="Show assigned tickets for ${esc(emp.display_name)}">${emp.assigned}</button></td>
+            <td><button type="button" class="workload-count-btn ${isOpenActive ? "is-active" : ""}" onclick="filterByEmployeeMetric(event, '${esc(emp.employee_id)}', '${esc(emp.display_name)}', 'open')" title="Show open tickets for ${esc(emp.display_name)}"><b>${emp.open}</b></button></td>
+            <td><button type="button" class="workload-count-btn ${isResolvedActive ? "is-active" : ""}" onclick="filterByEmployeeMetric(event, '${esc(emp.employee_id)}', '${esc(emp.display_name)}', 'resolved')" title="Show resolved tickets for ${esc(emp.display_name)}">${emp.resolved}</button></td>
+            <td><button type="button" class="workload-count-btn ${emp.overdue > 0 ? "is-overdue" : ""} ${isOverdueActive ? "is-active" : ""}" onclick="filterByEmployeeMetric(event, '${esc(emp.employee_id)}', '${esc(emp.display_name)}', 'overdue')" title="Show overdue tickets for ${esc(emp.display_name)}">${emp.overdue > 0 ? `<span class="tat-overdue-text">● ${emp.overdue}</span>` : "0"}</button></td>
             <td>${formatDuration(emp.avg_tat_seconds)}</td>
             <td title="${esc(emp.oldest_open_subject || "")}">${oldestTxt}</td>
         </tr>`;
     }).join("");
 }
 
+function ensureEmployeeOption(sel, employeeId, displayName) {
+    if (!sel || !employeeId) return;
+    if (![...sel.options].some(o => o.value === employeeId)) {
+        const opt = document.createElement("option");
+        opt.value = employeeId;
+        opt.textContent = displayName || (employeeId === "__unassigned__" ? "Unassigned" : employeeId);
+        sel.appendChild(opt);
+    }
+}
+
+function scrollToTicketQueue() {
+    const ticketsSection = $(".tickets");
+    if (!ticketsSection) return;
+    ticketsSection.scrollIntoView({ behavior: "smooth", block: "start" });
+    ticketsSection.classList.remove("jump-highlight");
+    void ticketsSection.offsetWidth;
+    ticketsSection.classList.add("jump-highlight");
+}
+
 window.filterByEmployee = (employeeId) => {
     const sel = $("#employeeFilter");
     if (!sel) return;
-    sel.value = (sel.value === employeeId) ? "all" : employeeId;
+    ensureEmployeeOption(sel, employeeId);
+    const nextEmp = (sel.value === employeeId) ? "all" : employeeId;
+    sel.value = nextEmp;
+    activeQuickFilter = "all";
+    $$(".quick-filters .chip").forEach(c => c.classList.toggle("active", c.dataset.quick === "all"));
     renderWorkloadTable(dashboardData || {});
     renderTickets();
+    if (nextEmp !== "all") scrollToTicketQueue();
+};
+
+window.filterByEmployeeMetric = (event, employeeId, displayName, metric) => {
+    if (event) event.stopPropagation();
+    const empSel = $("#employeeFilter");
+    const statusSel = $("#status");
+    const ageingSel = $("#ageingFilter");
+
+    activeQuickFilter = "all";
+    $$(".quick-filters .chip").forEach(c => c.classList.toggle("active", c.dataset.quick === "all"));
+
+    if (empSel) {
+        ensureEmployeeOption(empSel, employeeId, displayName);
+        empSel.value = employeeId;
+    }
+    if (statusSel && ageingSel) {
+        if (metric === "open") {
+            statusSel.value = "open";
+            ageingSel.value = "all";
+        } else if (metric === "resolved") {
+            statusSel.value = "resolved";
+            ageingSel.value = "all";
+        } else if (metric === "overdue") {
+            statusSel.value = "open";
+            ageingSel.value = "overdue";
+        } else {
+            // assigned
+            statusSel.value = "all";
+            ageingSel.value = "all";
+        }
+    }
+
+    renderWorkloadTable(dashboardData || {});
+    renderTickets();
+    scrollToTicketQueue();
 };
 
 // --------------------------------------------------

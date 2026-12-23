@@ -578,6 +578,53 @@ button:disabled {
     background: rgba(217, 214, 239, 0.45);
 }
 
+.workload-count-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 30px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid rgba(23, 23, 27, 0.14);
+    background: rgba(255, 255, 255, 0.75);
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+    transition: background .15s ease, border-color .15s ease, transform .12s ease;
+}
+
+.workload-count-btn:hover {
+    background: #17171b;
+    color: #fff;
+    border-color: #17171b;
+    transform: translateY(-1px);
+    opacity: 1;
+}
+
+.workload-count-btn:hover .tat-overdue-text {
+    color: #fecaca;
+}
+
+.workload-count-btn.is-active {
+    background: #17171b;
+    color: #fff;
+    border-color: #17171b;
+}
+
+.workload-count-btn.is-active .tat-overdue-text {
+    color: #fecaca;
+}
+
+.tickets.jump-highlight {
+    animation: ticketJumpPulse 1.1s ease;
+}
+
+@keyframes ticketJumpPulse {
+    0% { box-shadow: 0 0 0 0 rgba(23, 23, 27, 0.35); }
+    50% { box-shadow: 0 0 0 6px rgba(23, 23, 27, 0.14); }
+    100% { box-shadow: 0 0 0 0 rgba(23, 23, 27, 0); }
+}
+
 .balance-badge {
     display: inline-block;
     padding: 3px 8px;
