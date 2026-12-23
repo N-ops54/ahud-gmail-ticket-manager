@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 from uuid import UUID
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
 from fastapi import (
     FastAPI,
@@ -77,8 +77,17 @@ app.mount(
 # TICKET SERIALIZATION
 # --------------------------------------------------
 
+def _overdue_cutoff() -> datetime:
+    return datetime.now(timezone.utc) - timedelta(hours=settings.overdue_hours)
+
+
 def ticket_dict(t, db):
     emp = db.get(Employee, t.assignee_id) if t.assignee_id else None
+    is_overdue = bool(
+        t.status == "open"
+        and t.received_at is not None
+        and t.received_at < _overdue_cutoff()
+    )
 
     return {
         "ticket_uuid": str(t.ticket_uuid),
@@ -91,6 +100,7 @@ def ticket_dict(t, db):
         "category_key": t.category_key,
         "category_name": t.category_name,
         "status": t.status,
+        "is_overdue": is_overdue,
         "resolution_mode": t.resolution_mode,
         "assignee_id": t.assignee_id,
         "assignee_name": emp.display_name if emp else "Unassigned",
@@ -203,9 +213,29 @@ def dashboard(
         .where(Ticket.status == "open", *scope_filters)
     ) or 0
 
+    cutoff = _overdue_cutoff()
+
+    assigned_count = db.scalar(
+        select(func.count()).select_from(Ticket)
+        .where(
+            Ticket.status != "informational",
+            Ticket.assignee_id.is_not(None),
+            *scope_filters,
+        )
+    ) or 0
+
     resolved = db.scalar(
         select(func.count()).select_from(Ticket)
         .where(Ticket.status == "resolved", *scope_filters)
+    ) or 0
+
+    overdue_count = db.scalar(
+        select(func.count()).select_from(Ticket)
+        .where(
+            Ticket.status == "open",
+            Ticket.received_at < cutoff,
+            *scope_filters,
+        )
     ) or 0
 
     categories = db.execute(
@@ -232,8 +262,11 @@ def dashboard(
 
     return {
         "total": total,
+        "assigned": assigned_count,
         "open": open_count,
         "resolved": resolved,
+        "overdue": overdue_count,
+        "overdue_hours": settings.overdue_hours,
         "informational": informational_count,
         "resolution_rate": round(resolved * 100 / total) if total else 0,
         "categories": [{"name": n, "count": c} for n, c in categories],
@@ -268,7 +301,17 @@ def list_tickets(
     elif assignee != "all":
         stmt = stmt.where(Ticket.assignee_id == assignee)
 
-    if status != "all":
+    if status == "assigned":
+        stmt = stmt.where(
+            Ticket.status != "informational",
+            Ticket.assignee_id.is_not(None),
+        )
+    elif status == "overdue":
+        stmt = stmt.where(
+            Ticket.status == "open",
+            Ticket.received_at < _overdue_cutoff(),
+        )
+    elif status != "all":
         stmt = stmt.where(Ticket.status == status)
 
     if category != "all":

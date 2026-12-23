@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     gmail_query: str = "in:inbox newer_than:30d"
     gmail_lookback_days: int = 30
     gmail_max_results: int = 100
+    overdue_hours: int = 24
     gmail_credentials_file: str = "credentials.json"
     gmail_token_file: str = "token.json"
     gmail_sync_on_startup: bool = False

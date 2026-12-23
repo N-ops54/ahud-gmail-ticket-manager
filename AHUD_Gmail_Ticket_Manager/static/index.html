@@ -48,7 +48,7 @@
                 <p>Fresh conversations become tickets. Replies stay attached to their original thread.</p>
             </article>
 
-            <article class="card score">
+            <article class="card score" data-filter-status="open">
                 <div class="cardhead">Open tickets <span>01 / QUEUE</span></div>
                 <strong id="openCount">—</strong>
                 <div class="sub">Needs attention</div>
@@ -65,9 +65,11 @@
                 <div class="cardhead">Ticket pipeline <span id="totalLabel">— total</span></div>
                 <div class="bar"><i id="openBar"></i><i id="resolvedBar"></i></div>
                 <div class="stats">
-                    <div><b id="totalCount">—</b><small>Total tickets</small></div>
-                    <div><b id="resolvedCount">—</b><small>Resolved</small></div>
-                    <div><b id="rate">—%</b><small>Resolution rate</small></div>
+                    <div class="stat-filter" data-filter-status="all"><b id="totalCount">—</b><small>Total</small></div>
+                    <div class="stat-filter" data-filter-status="assigned"><b id="assignedCount">—</b><small>Assigned</small></div>
+                    <div class="stat-filter" data-filter-status="resolved"><b id="resolvedCount">—</b><small>Resolved</small></div>
+                    <div class="stat-filter is-overdue" data-filter-status="overdue"><b id="overdueCount">—</b><small>Overdue</small></div>
+                    <div><b id="rate">—%</b><small>Rate</small></div>
                 </div>
             </article>
 
@@ -109,8 +111,10 @@
                     <input id="search" placeholder="Search subject">
                     <select id="status">
                         <option value="all">All statuses</option>
+                        <option value="assigned">Assigned</option>
                         <option value="open">Open</option>
                         <option value="resolved">Resolved</option>
+                        <option value="overdue">Overdue</option>
                         <option value="informational">Information</option>
                     </select>
                 </div>

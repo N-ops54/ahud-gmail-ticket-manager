@@ -144,7 +144,9 @@ async function load() {
 
         $("#openCount").textContent = d.open;
         $("#totalCount").textContent = d.total;
+        if ($("#assignedCount")) $("#assignedCount").textContent = d.assigned ?? 0;
         $("#resolvedCount").textContent = d.resolved;
+        if ($("#overdueCount")) $("#overdueCount").textContent = d.overdue ?? 0;
         $("#rate").textContent = d.resolution_rate + "%";
         $("#totalLabel").textContent = d.total + " tickets";
 
@@ -216,6 +218,7 @@ async function loadTickets() {
                 <span class="status ${esc(t.status)}">
                     ${informational ? "Information" : esc(t.status)}
                 </span>
+                ${t.is_overdue ? `<span class="status overdue">overdue</span>` : ""}
                 ${t.status === "resolved" && t.resolved_by_email
                     ? `<span class="muted">by ${esc(t.resolved_by_email)}</span>`
                     : ""}
@@ -342,8 +345,45 @@ $("#syncBtn").onclick = async () => {
     }
 };
 
+function setupAdminMetricFilters() {
+    const nodes = document.querySelectorAll("[data-filter-status]");
+    const isAdmin = Boolean(currentUser?.is_admin);
+    nodes.forEach(node => {
+        if (!isAdmin) {
+            node.classList.remove("admin-clickable", "active-filter");
+            node.removeAttribute("title");
+            node.onclick = null;
+            return;
+        }
+        const statusVal = node.getAttribute("data-filter-status");
+        node.classList.add("admin-clickable");
+        node.title = `Filter table by ${statusVal} tickets`;
+        node.onclick = async () => {
+            const statusSelect = $("#status");
+            if (statusSelect) {
+                statusSelect.value = statusVal;
+            }
+            nodes.forEach(n => n.classList.toggle("active-filter", n === node));
+            await loadTickets();
+            const ticketsSection = $(".tickets");
+            if (ticketsSection) {
+                ticketsSection.scrollIntoView({ behavior: "smooth", block: "start" });
+                ticketsSection.classList.remove("jump-highlight");
+                void ticketsSection.offsetWidth;
+                ticketsSection.classList.add("jump-highlight");
+            }
+        };
+    });
+}
+
 $("#search").addEventListener("input", loadTickets);
-$("#status").addEventListener("change", loadTickets);
+$("#status").addEventListener("change", () => {
+    const cur = $("#status")?.value;
+    document.querySelectorAll("[data-filter-status]").forEach(n => {
+        n.classList.toggle("active-filter", Boolean(currentUser?.is_admin) && n.getAttribute("data-filter-status") === cur);
+    });
+    loadTickets();
+});
 
 async function init() {
     const backBtn = $("#backToAhudBtn");
@@ -363,6 +403,7 @@ async function init() {
                 : `${currentUser.username} · My Assigned Tickets`;
         }
         showWorkspace();
+        setupAdminMetricFilters();
         await syncAhudEmployees();
         await load();
     } catch (e) {
