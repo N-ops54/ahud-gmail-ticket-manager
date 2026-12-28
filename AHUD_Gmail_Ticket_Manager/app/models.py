@@ -94,6 +94,7 @@ class GmailSyncJob(Base):
     progress_message: Mapped[str] = mapped_column(Text, default="Queued for synchronization.")
     total_threads: Mapped[int | None] = mapped_column(Integer, nullable=True)
     processed_threads: Mapped[int] = mapped_column(Integer, default=0)
+    messages_scanned: Mapped[int] = mapped_column(Integer, default=0)
     created_tickets: Mapped[int] = mapped_column(Integer, default=0)
     replies_attached: Mapped[int] = mapped_column(Integer, default=0)
     duplicates_skipped: Mapped[int] = mapped_column(Integer, default=0)

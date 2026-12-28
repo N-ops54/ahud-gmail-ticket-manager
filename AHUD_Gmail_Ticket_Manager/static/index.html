@@ -126,27 +126,23 @@
                     </div>
                 </div>
 
-                <!-- Calendar (replaces Team Coverage) -->
-                <div class="overview-section" id="calendarSection" aria-label="Ticket Calendar">
+                <!-- Primary Workspace Navigation (replaces mini sidebar calendar) -->
+                <div class="overview-section" id="workspaceNavSection" aria-label="Workspace navigation">
                     <div class="cardhead">
-                        <span>Calendar</span>
-                        <button id="calTodayBtn" class="cal-today-btn" type="button" title="Jump to today">Today</button>
+                        <span>Navigation</span>
+                        <span>VIEWS</span>
                     </div>
-                    <div class="cal-nav">
-                        <button id="calPrevBtn" class="cal-nav-btn" type="button" aria-label="Previous month">‹</button>
-                        <strong id="calMonthLabel" class="cal-month-label">—</strong>
-                        <button id="calNextBtn" class="cal-nav-btn" type="button" aria-label="Next month">›</button>
-                    </div>
-                    <div class="cal-weekdays" aria-hidden="true">
-                        <span>Su</span><span>Mo</span><span>Tu</span><span>We</span><span>Th</span><span>Fr</span><span>Sa</span>
-                    </div>
-                    <div id="calGrid" class="cal-grid" role="grid" aria-label="Monthly ticket activity"></div>
-                    <div class="cal-legend" aria-label="Calendar status legend">
-                        <span><i class="cal-dot dot-within"></i>Within</span>
-                        <span><i class="cal-dot dot-ageing"></i>Ageing</span>
-                        <span><i class="cal-dot dot-overdue"></i>Overdue</span>
-                        <span><i class="cal-dot dot-resolved"></i>Resolved</span>
-                    </div>
+                    <nav class="sidebar-nav">
+                        <button id="navQueueBtn" class="sidebar-nav-btn active" type="button" aria-current="page">
+                            <span>Ticket Queue</span>
+                            <span class="nav-pill" id="navQueueCount">—</span>
+                        </button>
+                        <button id="navCalendarBtn" class="sidebar-nav-btn" type="button">
+                            <span>Calendar</span>
+                            <span class="nav-pill">Full view ↗</span>
+                        </button>
+                    </nav>
+                    <p class="section-note">Open the full-page Calendar workspace for Month, Week, and Day ticket history without triggering Gmail sync.</p>
                 </div>
 
                 <!-- Resolution Policy & SLA Rules -->
@@ -345,6 +341,57 @@
                         </table>
                     </div>
                 </section>
+            </div>
+        </section>
+
+        <!-- DEDICATED FULL-PAGE CALENDAR WORKSPACE -->
+        <section id="calendarWorkspace" class="cal-workspace" style="display:none;" aria-label="Calendar Workspace">
+            <div class="card cal-page-header">
+                <div class="cal-page-title-group">
+                    <span class="eyebrow">CALENDAR WORKSPACE</span>
+                    <h2 id="calPageHeading">Ticket Calendar</h2>
+                </div>
+                <div class="cal-page-controls">
+                    <div class="cal-month-controls">
+                        <button id="calPagePrevBtn" class="mini ghost-btn" type="button" aria-label="Previous period">‹ Prev</button>
+                        <strong id="calPageMonthLabel" class="cal-page-month-label">—</strong>
+                        <button id="calPageNextBtn" class="mini ghost-btn" type="button" aria-label="Next period">Next ›</button>
+                    </div>
+                    <button id="calPageTodayBtn" class="mini ghost-btn" type="button">Today</button>
+                    <div class="cal-view-switch" role="group" aria-label="Calendar page view mode">
+                        <button class="cal-view-btn active" type="button" data-cal-view="month">Month</button>
+                        <button class="cal-view-btn" type="button" data-cal-view="week">Week</button>
+                        <button class="cal-view-btn" type="button" data-cal-view="day">Day</button>
+                    </div>
+                    <button id="calReturnQueueBtn" class="mini" type="button">← Return to Ticket Queue</button>
+                </div>
+            </div>
+
+            <div class="cal-page-grid">
+                <div class="card cal-page-main">
+                    <div id="calSummaryStatus" class="cal-inline-status" style="display:none;"></div>
+                    <div id="calPageContent"></div>
+                    <div class="cal-legend cal-page-legend" aria-label="Calendar status legend">
+                        <span><i class="cal-dot dot-within"></i>Within SLA</span>
+                        <span><i class="cal-dot dot-ageing"></i>Ageing</span>
+                        <span><i class="cal-dot dot-overdue"></i>Overdue</span>
+                        <span><i class="cal-dot dot-resolved"></i>Resolved</span>
+                    </div>
+                </div>
+
+                <aside class="card cal-detail-panel" aria-label="Selected date ticket details">
+                    <div class="cal-detail-head">
+                        <div>
+                            <span class="eyebrow">SELECTED DATE</span>
+                            <h3 id="calDetailTitle">Select a date</h3>
+                        </div>
+                        <span id="calDetailCount" class="count-chip">0</span>
+                    </div>
+                    <div id="calDetailSummary" class="cal-detail-summary"></div>
+                    <div id="calDetailList" class="cal-detail-list">
+                        <p class="section-note">Click any date in the calendar to view its tickets.</p>
+                    </div>
+                </aside>
             </div>
         </section>
 

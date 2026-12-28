@@ -8,6 +8,7 @@ CREATE TABLE IF NOT EXISTS gmail_sync_jobs (
     progress_message TEXT NOT NULL DEFAULT 'Queued for synchronization.',
     total_threads INTEGER NULL,
     processed_threads INTEGER NOT NULL DEFAULT 0,
+    messages_scanned INTEGER NOT NULL DEFAULT 0,
     created_tickets INTEGER NOT NULL DEFAULT 0,
     replies_attached INTEGER NOT NULL DEFAULT 0,
     duplicates_skipped INTEGER NOT NULL DEFAULT 0,

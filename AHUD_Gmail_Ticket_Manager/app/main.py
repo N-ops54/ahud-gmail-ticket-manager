@@ -1,6 +1,7 @@
 
 import json
 import logging
+import threading
 import calendar as py_calendar
 from pathlib import Path
 from uuid import UUID
@@ -63,6 +64,15 @@ with engine.begin() as _conn:
     _conn.execute(text("ALTER TABLE employees ADD COLUMN IF NOT EXISTS role VARCHAR(40) DEFAULT 'user';"))
     _conn.execute(text("CREATE INDEX IF NOT EXISTS ix_ticket_received_at ON email_tickets (received_at);"))
     _conn.execute(text("CREATE INDEX IF NOT EXISTS ix_ticket_assignee_status_received ON email_tickets (assignee_id, status, received_at);"))
+    _conn.execute(text("CREATE INDEX IF NOT EXISTS ix_ticket_open_received ON email_tickets (received_at ASC) WHERE status = 'open' AND category_key <> 'information';"))
+    _conn.execute(text("CREATE INDEX IF NOT EXISTS ix_ticket_category_status ON email_tickets (category_key, status);"))
+    _conn.execute(text("CREATE INDEX IF NOT EXISTS ix_ticket_last_message_at ON email_tickets (last_message_at DESC);"))
+    _conn.execute(text("CREATE INDEX IF NOT EXISTS ix_ticket_resolved_at ON email_tickets (resolved_at DESC) WHERE resolved_at IS NOT NULL;"))
+    _conn.execute(text("CREATE INDEX IF NOT EXISTS ix_ticket_assignee_received ON email_tickets (assignee_id, received_at DESC);"))
+    _conn.execute(text("CREATE INDEX IF NOT EXISTS ix_employees_active ON employees (active, display_name);"))
+    _conn.execute(text("CREATE INDEX IF NOT EXISTS ix_transfer_ticket_uuid ON transfer_requests (ticket_uuid);"))
+    _conn.execute(text("CREATE INDEX IF NOT EXISTS ix_transfer_status_created ON transfer_requests (status, created_at DESC);"))
+    _conn.execute(text("ALTER TABLE gmail_sync_jobs ADD COLUMN IF NOT EXISTS messages_scanned INTEGER NOT NULL DEFAULT 0;"))
     _conn.execute(text("CREATE INDEX IF NOT EXISTS ix_gmail_sync_jobs_created_at ON gmail_sync_jobs (created_at DESC);"))
     _conn.execute(text(
         "CREATE UNIQUE INDEX IF NOT EXISTS uq_gmail_sync_jobs_active "
@@ -212,11 +222,31 @@ def _avg_or_none(values: list[int]) -> int | None:
 # TICKET SERIALIZATION
 # --------------------------------------------------
 
-def ticket_dict(t, db, now: datetime | None = None):
-    emp = db.get(Employee, t.assignee_id) if t.assignee_id else None
+def _employee_name_map(db: Session) -> dict[str, str]:
+    """Preload employee display names once per request to eliminate N+1 lookups."""
+    rows = db.execute(select(Employee.employee_id, Employee.display_name)).all()
+    return {eid: name for eid, name in rows}
+
+
+def ticket_dict(
+    t,
+    db,
+    now: datetime | None = None,
+    emp_map: dict[str, str] | None = None,
+    include_email_data: bool = True,
+):
+    if t.assignee_id:
+        if emp_map is not None:
+            assignee_name = emp_map.get(t.assignee_id, t.assignee_id)
+        else:
+            emp = db.get(Employee, t.assignee_id)
+            assignee_name = emp.display_name if emp else "Unassigned"
+    else:
+        assignee_name = "Unassigned"
+
     tat = compute_tat_metrics(t, now=now)
 
-    return {
+    data = {
         "ticket_uuid": str(t.ticket_uuid),
         "provider": t.provider,
         "provider_thread_id": t.provider_thread_id,
@@ -229,15 +259,17 @@ def ticket_dict(t, db, now: datetime | None = None):
         "status": t.status,
         "resolution_mode": t.resolution_mode,
         "assignee_id": t.assignee_id,
-        "assignee_name": emp.display_name if emp else "Unassigned",
+        "assignee_name": assignee_name,
         "last_message_at": t.last_message_at.isoformat(),
-        "last_reply_excerpt": t.last_reply_excerpt,
+        "last_reply_excerpt": t.last_reply_excerpt if include_email_data else "",
         "resolved_by_email": t.resolved_by_email,
         "resolved_at": t.resolved_at.isoformat() if t.resolved_at else None,
         "auto_resolution_reason": t.auto_resolution_reason,
-        "email_data": t.email_data,
         **tat,
     }
+    if include_email_data:
+        data["email_data"] = t.email_data
+    return data
 
 
 # --------------------------------------------------
@@ -519,6 +551,7 @@ def dashboard(
                 )
             )
 
+        latest_emp_map = _employee_name_map(db)
         return {
             "total": total,
             "open": open_count,
@@ -535,7 +568,7 @@ def dashboard(
             "oldest_open_subject": oldest_open_ticket.subject if oldest_open_ticket else None,
             "resolution_rate": round(resolved * 100 / total) if total else 0,
             "categories": categories,
-            "latest": [ticket_dict(t, db, now=now_utc) for t in latest],
+            "latest": [ticket_dict(t, db, now=now_utc, emp_map=latest_emp_map, include_email_data=False) for t in latest],
             "employees_workload": employees_workload,
             "team_avg_open": team_avg_open,
             "server_time": now_utc.isoformat(),
@@ -594,8 +627,9 @@ def list_tickets(
             )
 
         now_utc = datetime.now(timezone.utc)
+        emp_map = _employee_name_map(db)
         return [
-            ticket_dict(t, db, now=now_utc)
+            ticket_dict(t, db, now=now_utc, emp_map=emp_map, include_email_data=False)
             for t in db.scalars(stmt).all()
         ]
 
@@ -732,12 +766,13 @@ def list_tickets_history(
             stmt = stmt.where(Ticket.assignee_id.in_(current_user.assignee_ids))
 
         rows = db.scalars(stmt).all()
+        emp_map = _employee_name_map(db)
         return {
             "date": d_start_iso,
             "end_date": d_end_iso,
             "timezone": settings.app_timezone,
             "count": len(rows),
-            "tickets": [ticket_dict(t, db, now=now_utc) for t in rows],
+            "tickets": [ticket_dict(t, db, now=now_utc, emp_map=emp_map, include_email_data=False) for t in rows],
             "server_time": now_utc.isoformat(),
         }
 
@@ -771,12 +806,13 @@ def smart_tickets(
         ).all()
 
         if open_rows:
+            emp_map = _employee_name_map(db)
             return {
                 "mode": "unresolved",
                 "unresolved_count": len(open_rows),
                 "fallback_days": fallback_days,
                 "message": f"Showing all {len(open_rows)} unresolved ticket(s) across all dates.",
-                "tickets": [ticket_dict(t, db, now=now_utc) for t in open_rows],
+                "tickets": [ticket_dict(t, db, now=now_utc, emp_map=emp_map, include_email_data=False) for t in open_rows],
                 "server_time": now_utc.isoformat(),
             }
 
@@ -800,12 +836,13 @@ def smart_tickets(
         ).all()
 
         if resolved_rows:
+            emp_map = _employee_name_map(db)
             return {
                 "mode": "resolved_fallback",
                 "unresolved_count": 0,
                 "fallback_days": fallback_days,
                 "message": f"All caught up on open tickets. Showing {len(resolved_rows)} resolved ticket(s) from the last {fallback_days} days.",
-                "tickets": [ticket_dict(t, db, now=now_utc) for t in resolved_rows],
+                "tickets": [ticket_dict(t, db, now=now_utc, emp_map=emp_map, include_email_data=False) for t in resolved_rows],
                 "server_time": now_utc.isoformat(),
             }
 
@@ -856,6 +893,7 @@ def sync_job_dict(job: GmailSyncJob) -> dict:
         "progress_message": job.progress_message,
         "total_threads": job.total_threads,
         "processed_threads": job.processed_threads,
+        "messages_scanned": getattr(job, "messages_scanned", 0) or 0,
         "created_tickets": job.created_tickets,
         "replies_attached": job.replies_attached,
         "duplicates_skipped": job.duplicates_skipped,
@@ -951,6 +989,7 @@ def run_gmail_sync_job(job_id: UUID) -> None:
 
         _update_sync_job(
             job_id,
+            messages_scanned=len(messages),
             progress_message=f"Ingesting {len(messages)} message(s) into ticket database…",
         )
 
@@ -1005,7 +1044,7 @@ def run_gmail_sync_job(job_id: UUID) -> None:
 def sync_gmail(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
-    current_admin: AhudUser = Depends(require_ahud_admin),
+    current_user: AhudUser = Depends(get_current_ahud_user),
 ):
     recover_stale_sync_jobs(db)
 
@@ -1026,7 +1065,7 @@ def sync_gmail(
 
     job = GmailSyncJob(
         status="queued",
-        requested_by=(current_admin.username or current_admin.email or "admin")[:120],
+        requested_by=(current_user.username or current_user.email or "user")[:120],
         progress_message="Queued for synchronization.",
         heartbeat_at=datetime.now(timezone.utc),
     )
@@ -1052,7 +1091,13 @@ def sync_gmail(
             }
         raise HTTPException(status_code=409, detail="Could not enqueue Gmail sync job due to concurrent request.")
 
-    background_tasks.add_task(run_gmail_sync_job, job.job_id)
+    worker = threading.Thread(
+        target=run_gmail_sync_job,
+        args=(job.job_id,),
+        name=f"gmail-sync-{str(job.job_id)[:8]}",
+        daemon=True,
+    )
+    worker.start()
 
     return {
         "job_id": str(job.job_id),
@@ -1066,7 +1111,7 @@ def sync_gmail(
 @app.get("/api/sync/gmail/status")
 def get_latest_gmail_sync_status(
     db: Session = Depends(get_db),
-    _admin: AhudUser = Depends(require_ahud_admin),
+    _current_user: AhudUser = Depends(get_current_ahud_user),
 ):
     recover_stale_sync_jobs(db)
     job = db.scalar(
@@ -1086,7 +1131,7 @@ def get_latest_gmail_sync_status(
 def get_gmail_sync_status(
     job_id: UUID,
     db: Session = Depends(get_db),
-    _admin: AhudUser = Depends(require_ahud_admin),
+    _current_user: AhudUser = Depends(get_current_ahud_user),
 ):
     recover_stale_sync_jobs(db)
     job = db.get(GmailSyncJob, job_id)

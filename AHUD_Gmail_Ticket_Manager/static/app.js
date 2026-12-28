@@ -33,16 +33,34 @@ const SYNC_POLL_MS = 2500;
 let activeSyncJobId = null;
 let syncPollTimer = null;
 
-// Calendar state
+// Workspace navigation & Calendar state
+let activeWorkspace = "queue"; // "queue" | "calendar"
 const _initNow = new Date();
 let calYear = _initNow.getFullYear();
 let calMonth = _initNow.getMonth(); // 0-indexed
 let calSummaryMap = new Map(); // "YYYY-MM-DD" -> summary object
+let calLoadedMonthKey = null;
+let calSummaryLoading = false;
+let calSummaryError = null;
 let calMode = "smart"; // "smart" | "calendar"
-let calView = "day";   // "day" | "week" | "month"
-let calSelectedDate = null; // "YYYY-MM-DD"
+let calView = "month"; // "month" | "week" | "day"
+let calSelectedDate = `${_initNow.getFullYear()}-${String(_initNow.getMonth() + 1).padStart(2, "0")}-${String(_initNow.getDate()).padStart(2, "0")}`;
 let calHistoryTickets = [];
 let calHistoryRange = { start: null, end: null };
+let calHistoryLoading = false;
+let calHistoryError = null;
+
+// Independent loading states & request sequencing
+let smartQueueLoading = false;
+let smartQueueError = null;
+let ticketsLoaded = false;
+let smartReqSeq = 0;
+let smartAbortCtrl = null;
+let calSummarySeq = 0;
+let calHistorySeq = 0;
+let calHistoryAbortCtrl = null;
+let dashboardReqSeq = 0;
+let ticketsReqSeq = 0;
 
 // --------------------------------------------------
 // AUTH & SESSION (EXISTING AHUD MECHANISM)
@@ -95,7 +113,7 @@ function showWorkspace() {
 
     if (gate) gate.style.display = "none";
     if (ws) ws.style.display = "";
-    if (syncBtn) syncBtn.style.display = currentUser?.is_admin ? "" : "none";
+    if (syncBtn) syncBtn.style.display = "";
     if (refreshBtn) refreshBtn.style.display = "";
 }
 
@@ -318,130 +336,328 @@ function formatReadableDate(iso) {
     }
 }
 
-async function loadCalendarSummary(y = calYear, mZero = calMonth) {
+async function loadCalendarSummary(y = calYear, mZero = calMonth, { force = false } = {}) {
+    const mk = monthKey(y, mZero);
+    if (!force && calLoadedMonthKey === mk && !calSummaryError) {
+        renderCalendarPage();
+        return;
+    }
+    const seq = ++calSummarySeq;
+    calSummaryLoading = true;
+    calSummaryError = null;
+    renderCalendarStatus();
     try {
-        const mk = monthKey(y, mZero);
         const res = await api(`api/calendar/summary?month=${encodeURIComponent(mk)}`);
+        if (seq !== calSummarySeq) return; // Discard stale response
         calSummaryMap = new Map();
         for (const day of (res.days || [])) {
             calSummaryMap.set(day.date, day);
         }
-        renderCalendar();
+        calLoadedMonthKey = mk;
+        calSummaryLoading = false;
+        renderCalendarStatus();
+        renderCalendarPage();
     } catch (e) {
+        if (seq !== calSummarySeq) return;
+        calSummaryLoading = false;
+        calSummaryError = e?.message || "Failed to load calendar summary.";
+        renderCalendarStatus();
         console.error("Failed to load calendar summary:", e);
     }
 }
 
+function renderCalendarStatus() {
+    const el = $("#calSummaryStatus");
+    if (!el) return;
+    if (calSummaryLoading) {
+        el.style.display = "flex";
+        el.className = "cal-inline-status";
+        el.innerHTML = `<span>Loading calendar activity…</span>`;
+    } else if (calSummaryError) {
+        el.style.display = "flex";
+        el.className = "cal-inline-status is-error";
+        el.innerHTML = `<span>${esc(calSummaryError)}</span><button class="mini ghost-btn" type="button" onclick="loadCalendarSummary(calYear, calMonth, { force: true })">Retry</button>`;
+    } else {
+        el.style.display = "none";
+        el.innerHTML = "";
+    }
+}
+
+function switchWorkspace(target) {
+    activeWorkspace = target === "calendar" ? "calendar" : "queue";
+    const ws = $("#workspace");
+    const calWs = $("#calendarWorkspace");
+    const navQueue = $("#navQueueBtn");
+    const navCal = $("#navCalendarBtn");
+
+    if (ws) ws.style.display = activeWorkspace === "queue" ? "" : "none";
+    if (calWs) calWs.style.display = activeWorkspace === "calendar" ? "flex" : "none";
+    if (navQueue) {
+        navQueue.classList.toggle("active", activeWorkspace === "queue");
+        navQueue.setAttribute("aria-current", activeWorkspace === "queue" ? "page" : "false");
+    }
+    if (navCal) {
+        navCal.classList.toggle("active", activeWorkspace === "calendar");
+        navCal.setAttribute("aria-current", activeWorkspace === "calendar" ? "page" : "false");
+    }
+
+    if (activeWorkspace === "calendar") {
+        // Lazy-load calendar without triggering Gmail sync or reloading dashboard.
+        if (!calSelectedDate) calSelectedDate = toIsoDate(new Date(nowUtcMs()));
+        loadCalendarSummary(calYear, calMonth);
+        selectCalendarDate(calSelectedDate, calView, false);
+    } else {
+        // Keep queue filters/sorting intact and simply ensure UI reflects latest state.
+        renderCalendarBar();
+        renderTickets();
+    }
+}
+
 function renderCalendar() {
-    const grid = $("#calGrid");
-    const label = $("#calMonthLabel");
-    if (!grid || !label) return;
+    // Kept as alias for dedicated full-page calendar rendering.
+    renderCalendarPage();
+}
+
+function renderCalendarPage() {
+    const content = $("#calPageContent");
+    const label = $("#calPageMonthLabel");
+    if (!content || !label) return;
 
     const firstOfMonth = new Date(calYear, calMonth, 1);
-    label.textContent = firstOfMonth.toLocaleDateString(undefined, { month: "long", year: "numeric" });
+    if (calView === "week" && calSelectedDate) {
+        const r = getRangeForView(calSelectedDate, "week");
+        label.textContent = `${r.start} – ${r.end}`;
+    } else if (calView === "day" && calSelectedDate) {
+        label.textContent = formatReadableDate(calSelectedDate);
+    } else {
+        label.textContent = firstOfMonth.toLocaleDateString(undefined, { month: "long", year: "numeric" });
+    }
 
-    const startDay = firstOfMonth.getDay();
-    const daysInMonth = new Date(calYear, calMonth + 1, 0).getDate();
-    const prevMonthDays = new Date(calYear, calMonth, 0).getDate();
+    $$("#calendarWorkspace .cal-view-btn").forEach(btn => {
+        btn.classList.toggle("active", btn.dataset.calView === calView);
+    });
+
     const todayIso = toIsoDate(new Date(nowUtcMs()));
 
-    const range = (calMode === "calendar" && calSelectedDate)
-        ? getRangeForView(calSelectedDate, calView)
-        : { start: null, end: null };
+    if (calView === "month") {
+        const startDay = firstOfMonth.getDay();
+        const daysInMonth = new Date(calYear, calMonth + 1, 0).getDate();
+        const prevMonthDays = new Date(calYear, calMonth, 0).getDate();
 
-    const cells = [];
-    for (let i = startDay - 1; i >= 0; i--) {
-        const dayNum = prevMonthDays - i;
-        const dt = new Date(calYear, calMonth - 1, dayNum);
-        cells.push({ dayNum, iso: toIsoDate(dt), outside: true });
-    }
-    for (let d = 1; d <= daysInMonth; d++) {
-        const dt = new Date(calYear, calMonth, d);
-        cells.push({ dayNum: d, iso: toIsoDate(dt), outside: false });
-    }
-    const rem = cells.length % 7;
-    if (rem !== 0) {
-        const need = 7 - rem;
-        for (let d = 1; d <= need; d++) {
-            const dt = new Date(calYear, calMonth + 1, d);
-            cells.push({ dayNum: d, iso: toIsoDate(dt), outside: true });
+        const cells = [];
+        for (let i = startDay - 1; i >= 0; i--) {
+            const dayNum = prevMonthDays - i;
+            const dt = new Date(calYear, calMonth - 1, dayNum);
+            cells.push({ dayNum, iso: toIsoDate(dt), outside: true });
+        }
+        for (let d = 1; d <= daysInMonth; d++) {
+            const dt = new Date(calYear, calMonth, d);
+            cells.push({ dayNum: d, iso: toIsoDate(dt), outside: false });
+        }
+        const rem = cells.length % 7;
+        if (rem !== 0) {
+            for (let d = 1; d <= 7 - rem; d++) {
+                const dt = new Date(calYear, calMonth + 1, d);
+                cells.push({ dayNum: d, iso: toIsoDate(dt), outside: true });
+            }
+        }
+
+        const gridHtml = cells.map(c => {
+            const info = calSummaryMap.get(c.iso);
+            const classes = ["cal-full-cell"];
+            if (c.outside) classes.push("is-outside");
+            if (c.iso === todayIso) classes.push("is-today");
+            if (c.iso === calSelectedDate) classes.push("is-selected");
+
+            let badges = "";
+            let totalBadge = "";
+            if (info && info.total > 0) {
+                totalBadge = `<span class="cal-cell-total">${info.total}</span>`;
+                const parts = [];
+                if (info.overdue > 0) parts.push(`<span class="cal-mini-pill cal-pill-overdue">${info.overdue} OD</span>`);
+                if (info.ageing > 0) parts.push(`<span class="cal-mini-pill cal-pill-ageing">${info.ageing} AG</span>`);
+                if (info.within_sla > 0) parts.push(`<span class="cal-mini-pill cal-pill-within">${info.within_sla} OK</span>`);
+                if (info.resolved > 0) parts.push(`<span class="cal-mini-pill cal-pill-resolved">${info.resolved} RS</span>`);
+                badges = `<div class="cal-cell-badges">${parts.join("")}</div>`;
+            }
+
+            return `<button type="button" class="${classes.join(" ")}" data-cal-date="${c.iso}" aria-label="${esc(c.iso)}">
+                <div class="cal-cell-top"><span class="cal-cell-num">${c.dayNum}</span>${totalBadge}</div>
+                ${badges}
+            </button>`;
+        }).join("");
+
+        content.innerHTML = `
+            <div class="cal-full-weekdays">
+                <span>Sun</span><span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span>
+            </div>
+            <div class="cal-full-grid">${gridHtml}</div>
+        `;
+    } else if (calView === "week") {
+        const range = getRangeForView(calSelectedDate || todayIso, "week");
+        const startDt = parseIsoDate(range.start);
+        const cols = [];
+        for (let i = 0; i < 7; i++) {
+            const dt = new Date(startDt);
+            dt.setDate(startDt.getDate() + i);
+            const iso = toIsoDate(dt);
+            const info = calSummaryMap.get(iso);
+            const dayName = dt.toLocaleDateString(undefined, { weekday: "short", day: "numeric" });
+            const cls = ["cal-week-col"];
+            if (iso === todayIso) cls.push("is-today");
+            if (iso === calSelectedDate) cls.push("is-selected");
+            let body = `<small class="section-note">No actionable tickets</small>`;
+            if (info && info.total > 0) {
+                const pills = [];
+                if (info.overdue > 0) pills.push(`<span class="cal-mini-pill cal-pill-overdue">${info.overdue} Overdue</span>`);
+                if (info.ageing > 0) pills.push(`<span class="cal-mini-pill cal-pill-ageing">${info.ageing} Ageing</span>`);
+                if (info.within_sla > 0) pills.push(`<span class="cal-mini-pill cal-pill-within">${info.within_sla} Within</span>`);
+                if (info.resolved > 0) pills.push(`<span class="cal-mini-pill cal-pill-resolved">${info.resolved} Resolved</span>`);
+                body = `<div class="cal-cell-badges">${pills.join("")}</div>`;
+            }
+            cols.push(`<button type="button" class="${cls.join(" ")}" data-cal-date="${iso}">
+                <div class="cal-week-head"><span>${esc(dayName)}</span><span>${info ? info.total : 0}</span></div>
+                ${body}
+            </button>`);
+        }
+        content.innerHTML = `<div class="cal-week-grid">${cols.join("")}</div>`;
+    } else {
+        // Day view renders ticket list directly inside main pane too.
+        if (calHistoryLoading) {
+            content.innerHTML = `<div class="cal-inline-status">Loading tickets for ${esc(calSelectedDate || todayIso)}…</div>`;
+        } else if (calHistoryError) {
+            content.innerHTML = `<div class="cal-inline-status is-error"><span>${esc(calHistoryError)}</span><button class="mini ghost-btn" type="button" onclick="selectCalendarDate('${esc(calSelectedDate || todayIso)}', 'day', false)">Retry</button></div>`;
+        } else if (!calHistoryTickets.length) {
+            content.innerHTML = `<p class="section-note">No tickets received on ${esc(formatReadableDate(calSelectedDate || todayIso))}.</p>`;
+        } else {
+            content.innerHTML = `<div class="cal-detail-list">${calHistoryTickets.map(renderCalTicketCard).join("")}</div>`;
         }
     }
 
-    grid.innerHTML = cells.map(c => {
-        const info = calSummaryMap.get(c.iso);
-        const classes = ["cal-day"];
-        if (c.outside) classes.push("is-outside");
-        if (c.iso === todayIso) classes.push("is-today");
-        if (calMode === "calendar" && c.iso === calSelectedDate) {
-            classes.push("is-selected");
-        } else if (range.start && range.end && c.iso >= range.start && c.iso <= range.end && range.start !== range.end) {
-            classes.push("is-in-range");
-        }
+    renderCalendarDetailPanel();
+}
 
-        let dots = "";
-        let tip = c.iso;
-        if (info && info.total > 0) {
-            const parts = [];
-            if (info.overdue > 0) parts.push(`<i class="cal-dot dot-overdue" title="${info.overdue} overdue"></i>`);
-            if (info.ageing > 0) parts.push(`<i class="cal-dot dot-ageing" title="${info.ageing} ageing"></i>`);
-            if (info.within_sla > 0) parts.push(`<i class="cal-dot dot-within" title="${info.within_sla} within SLA"></i>`);
-            if (info.resolved > 0) parts.push(`<i class="cal-dot dot-resolved" title="${info.resolved} resolved"></i>`);
-            dots = parts.join("");
-            tip = `${c.iso}: ${info.total} ticket(s) — ${info.open} open (${info.overdue} overdue, ${info.ageing} ageing), ${info.resolved} resolved`;
-        }
+function renderCalTicketCard(t) {
+    const tat = computeClientTat(t);
+    const info = t.status === "informational";
+    return `<button type="button" class="cal-ticket-card" data-open-ticket="${esc(t.ticket_uuid)}">
+        <strong>${esc(t.subject || "(No subject)")}</strong>
+        <div class="cal-ticket-meta">
+            <span>${esc(t.sender || "—")}</span>
+            <span>·</span>
+            <span>${esc(formatDateTime(t.received_at))}</span>
+        </div>
+        <div class="cal-ticket-meta">
+            <span class="${categoryClass(t)}">${esc(t.category_name)}</span>
+            <span class="status ${esc(t.status)}">${info ? "Information" : esc(t.status)}</span>
+            ${renderSlaBadge(tat)}
+            <span>${info ? "—" : esc(t.assignee_name || "Unassigned")}</span>
+        </div>
+    </button>`;
+}
 
-        return `<button type="button" class="${classes.join(" ")}" data-cal-date="${c.iso}" title="${esc(tip)}" aria-label="${esc(tip)}">
-            <span>${c.dayNum}</span>
-            <span class="cal-dots">${dots}</span>
-        </button>`;
-    }).join("");
+function renderCalendarDetailPanel() {
+    const titleEl = $("#calDetailTitle");
+    const countEl = $("#calDetailCount");
+    const summaryEl = $("#calDetailSummary");
+    const listEl = $("#calDetailList");
+    if (!titleEl || !countEl || !summaryEl || !listEl) return;
 
-    $$("#calGrid [data-cal-date]").forEach(btn => {
-        btn.addEventListener("click", () => {
-            const iso = btn.dataset.calDate;
-            if (!iso) return;
-            const d = parseIsoDate(iso);
-            const monthChanged = (d.getFullYear() !== calYear || d.getMonth() !== calMonth);
-            calYear = d.getFullYear();
-            calMonth = d.getMonth();
-            selectCalendarDate(iso, calView, monthChanged);
-        });
-    });
+    if (!calSelectedDate) {
+        titleEl.textContent = "Select a date";
+        countEl.textContent = "0";
+        summaryEl.innerHTML = "";
+        listEl.innerHTML = `<p class="section-note">Click any date in the calendar to view its tickets.</p>`;
+        return;
+    }
+
+    if (calView === "week") {
+        const r = getRangeForView(calSelectedDate, "week");
+        titleEl.textContent = `${r.start} → ${r.end}`;
+    } else if (calView === "month") {
+        titleEl.textContent = new Date(calYear, calMonth, 1).toLocaleDateString(undefined, { month: "long", year: "numeric" });
+    } else {
+        titleEl.textContent = formatReadableDate(calSelectedDate);
+    }
+
+    countEl.textContent = String(calHistoryTickets.length);
+
+    if (calHistoryLoading) {
+        summaryEl.innerHTML = "";
+        listEl.innerHTML = `<div class="cal-inline-status">Loading ticket history…</div>`;
+        return;
+    }
+    if (calHistoryError) {
+        summaryEl.innerHTML = "";
+        listEl.innerHTML = `<div class="cal-inline-status is-error"><span>${esc(calHistoryError)}</span><button class="mini ghost-btn" type="button" onclick="selectCalendarDate('${esc(calSelectedDate)}', '${esc(calView)}', false)">Retry</button></div>`;
+        return;
+    }
+
+    let od = 0, ag = 0, ok = 0, rs = 0;
+    for (const t of calHistoryTickets) {
+        const tat = computeClientTat(t);
+        if (tat.slaStatus === "overdue") od++;
+        else if (tat.slaStatus === "ageing") ag++;
+        else if (tat.slaStatus === "within_sla") ok++;
+        else if (tat.slaStatus === "resolved") rs++;
+    }
+    summaryEl.innerHTML = [
+        od ? `<span class="cal-mini-pill cal-pill-overdue">${od} Overdue</span>` : "",
+        ag ? `<span class="cal-mini-pill cal-pill-ageing">${ag} Ageing</span>` : "",
+        ok ? `<span class="cal-mini-pill cal-pill-within">${ok} Within SLA</span>` : "",
+        rs ? `<span class="cal-mini-pill cal-pill-resolved">${rs} Resolved</span>` : "",
+    ].join("");
+
+    if (!calHistoryTickets.length) {
+        listEl.innerHTML = `<p class="section-note">No tickets received in this range.</p>`;
+        return;
+    }
+
+    listEl.innerHTML = calHistoryTickets.map(renderCalTicketCard).join("");
 }
 
 async function selectCalendarDate(isoDate, view = calView, reloadMonth = false) {
-    calMode = "calendar";
-    calView = view || "day";
+    calView = view || "month";
     calSelectedDate = isoDate;
     const range = getRangeForView(isoDate, calView);
     calHistoryRange = range;
+
+    if (calHistoryAbortCtrl) {
+        try { calHistoryAbortCtrl.abort(); } catch { }
+    }
+    calHistoryAbortCtrl = new AbortController();
+    const seq = ++calHistorySeq;
+
+    calHistoryLoading = true;
+    calHistoryError = null;
+    renderCalendarPage();
 
     try {
         const qs = range.start === range.end
             ? `date=${encodeURIComponent(range.start)}`
             : `date=${encodeURIComponent(range.start)}&end_date=${encodeURIComponent(range.end)}`;
         const [hist] = await Promise.all([
-            api(`api/tickets/history?${qs}`),
-            reloadMonth ? loadCalendarSummary(calYear, calMonth) : Promise.resolve(),
+            api(`api/tickets/history?${qs}`, { signal: calHistoryAbortCtrl.signal }),
+            reloadMonth ? loadCalendarSummary(calYear, calMonth, { force: true }) : Promise.resolve(),
         ]);
+        if (seq !== calHistorySeq) return; // Discard stale response
         calHistoryTickets = Array.isArray(hist.tickets) ? hist.tickets : [];
+        calHistoryLoading = false;
     } catch (e) {
+        if (e?.name === "AbortError" || seq !== calHistorySeq) return;
         console.error("Failed to load history:", e);
         calHistoryTickets = [];
+        calHistoryLoading = false;
+        calHistoryError = e?.message || "Failed to load ticket history.";
     }
 
-    renderCalendar();
+    renderCalendarPage();
     renderCalendarBar();
-    renderTickets();
+    if (activeWorkspace === "queue" && calMode === "calendar") renderTickets();
 }
 
 function returnToSmartQueue() {
     calMode = "smart";
-    calSelectedDate = null;
-    calHistoryTickets = [];
-    calHistoryRange = { start: null, end: null };
-    renderCalendar();
     renderCalendarBar();
     renderTickets();
 }
@@ -456,56 +672,45 @@ function renderCalendarBar() {
     const nextBtn = $("#calRangeNextBtn");
     const backBtn = $("#backToQueueBtn");
 
-    $$(".cal-view-btn").forEach(btn => {
-        btn.classList.toggle("active", calMode === "calendar" && btn.dataset.calView === calView);
-    });
+    if (eyebrow) eyebrow.textContent = "WORKSPACE";
+    if (title) title.textContent = "Ticket queue";
+    if (prevBtn) prevBtn.style.display = "none";
+    if (todayBtn) todayBtn.style.display = "none";
+    if (nextBtn) nextBtn.style.display = "none";
+    if (backBtn) backBtn.style.display = "none";
 
-    if (calMode === "calendar" && calSelectedDate) {
-        if (eyebrow) eyebrow.textContent = "CALENDAR HISTORY";
-        if (title) title.textContent = calView === "day"
-            ? formatReadableDate(calSelectedDate)
-            : calView === "week"
-                ? `Week of ${calHistoryRange.start}`
-                : new Date(calYear, calMonth, 1).toLocaleDateString(undefined, { month: "long", year: "numeric" });
-        if (badge) {
-            badge.textContent = `History · ${calView.toUpperCase()}`;
+    if (badge) {
+        if (smartQueueLoading) {
+            badge.textContent = "Calculating…";
+            badge.className = "cal-mode-badge";
+        } else if (smartQueueError) {
+            badge.textContent = "Smart queue error";
             badge.className = "cal-mode-badge is-history";
+        } else if (smartQueueInfo.mode === "resolved_fallback") {
+            badge.textContent = "2-Day Resolved";
+            badge.className = "cal-mode-badge is-fallback";
+        } else if (smartQueueInfo.mode === "empty") {
+            badge.textContent = "All caught up";
+            badge.className = "cal-mode-badge is-fallback";
+        } else {
+            badge.textContent = "Smart queue";
+            badge.className = "cal-mode-badge";
         }
-        if (note) {
-            const labelRange = calHistoryRange.start === calHistoryRange.end
-                ? calHistoryRange.start
-                : `${calHistoryRange.start} to ${calHistoryRange.end}`;
-            note.textContent = `${calHistoryTickets.length} ticket(s) received on ${labelRange}`;
+    }
+
+    if (note) {
+        if (smartQueueLoading) {
+            note.innerHTML = `Updating Smart Queue… (showing available tickets)`;
+        } else if (smartQueueError) {
+            note.innerHTML = `<span class="tat-overdue-text">${esc(smartQueueError)}</span> <button class="mini ghost-btn" type="button" onclick="loadSmartQueue()">Retry</button>`;
+        } else {
+            note.textContent = smartQueueInfo.message || "Showing unresolved actionable tickets.";
         }
-        if (prevBtn) prevBtn.style.display = "";
-        if (todayBtn) todayBtn.style.display = "";
-        if (nextBtn) nextBtn.style.display = "";
-        if (backBtn) backBtn.style.display = "";
-    } else {
-        if (eyebrow) eyebrow.textContent = "WORKSPACE";
-        if (title) title.textContent = "Ticket queue";
-        if (badge) {
-            if (smartQueueInfo.mode === "resolved_fallback") {
-                badge.textContent = "2-Day Resolved";
-                badge.className = "cal-mode-badge is-fallback";
-            } else if (smartQueueInfo.mode === "empty") {
-                badge.textContent = "All caught up";
-                badge.className = "cal-mode-badge is-fallback";
-            } else {
-                badge.textContent = "Smart queue";
-                badge.className = "cal-mode-badge";
-            }
-        }
-        if (note) note.textContent = smartQueueInfo.message || "Showing unresolved actionable tickets.";
-        if (prevBtn) prevBtn.style.display = "none";
-        if (todayBtn) todayBtn.style.display = "none";
-        if (nextBtn) nextBtn.style.display = "none";
-        if (backBtn) backBtn.style.display = "none";
     }
 }
 
 // --------------------------------------------------
-// DATA LOADING
+// INDEPENDENT, NON-BLOCKING DATA LOADING
 // --------------------------------------------------
 
 async function loadTeamCoverage() {
@@ -535,51 +740,90 @@ async function loadPendingTransfers() {
     }
 }
 
-async function load({ silent = false } = {}) {
+async function loadDashboard() {
+    const seq = ++dashboardReqSeq;
     try {
-        const [d, tickets, smart] = await Promise.all([
-            api("api/dashboard"),
-            api("api/tickets?limit=500"),
-            api("api/tickets/smart"),
-            loadTeamCoverage(),
-            loadPendingTransfers(),
-            loadCalendarSummary(calYear, calMonth),
-        ]);
-
+        const d = await api("api/dashboard");
+        if (seq !== dashboardReqSeq) return;
         if (d.server_time) {
             const srvMs = Date.parse(d.server_time);
             if (!isNaN(srvMs)) serverOffsetMs = srvMs - Date.now();
         }
-
         dashboardData = d;
-        allTickets = Array.isArray(tickets) ? tickets : [];
-        smartQueueInfo = smart || { mode: "unresolved", message: "", unresolved_count: 0, tickets: [] };
-
-        if (calMode === "calendar" && calSelectedDate) {
-            const range = getRangeForView(calSelectedDate, calView);
-            const qs = range.start === range.end
-                ? `date=${encodeURIComponent(range.start)}`
-                : `date=${encodeURIComponent(range.start)}&end_date=${encodeURIComponent(range.end)}`;
-            const hist = await api(`api/tickets/history?${qs}`);
-            calHistoryTickets = Array.isArray(hist.tickets) ? hist.tickets : [];
-        }
-
         applyRoleVisibility();
-        populateCategoryFilter();
         renderOverview(d);
         renderWorkloadTable(d);
-        renderCalendarBar();
-        renderTickets();
-
+        const navCnt = $("#navQueueCount");
+        if (navCnt) navCnt.textContent = String(d.open ?? 0);
         const refEl = $("#lastRefreshed");
         if (refEl) {
             refEl.textContent = "Updated " + new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
         }
+    } catch (e) {
+        if (seq === dashboardReqSeq) console.error("Dashboard load error:", e);
+    }
+}
 
+async function loadAllTickets() {
+    const seq = ++ticketsReqSeq;
+    try {
+        const tickets = await api("api/tickets?limit=500");
+        if (seq !== ticketsReqSeq) return;
+        allTickets = Array.isArray(tickets) ? tickets : [];
+        ticketsLoaded = true;
+        populateCategoryFilter();
+        renderTickets();
         if (activeDrawerTicketId) {
             const updated = allTickets.find(t => t.ticket_uuid === activeDrawerTicketId)
                 || calHistoryTickets.find(t => t.ticket_uuid === activeDrawerTicketId);
             if (updated) renderDrawerContent(updated);
+        }
+    } catch (e) {
+        if (seq === ticketsReqSeq) console.error("Tickets load error:", e);
+    }
+}
+
+async function loadSmartQueue() {
+    if (smartAbortCtrl) {
+        try { smartAbortCtrl.abort(); } catch { }
+    }
+    smartAbortCtrl = new AbortController();
+    const seq = ++smartReqSeq;
+    smartQueueLoading = true;
+    smartQueueError = null;
+    renderCalendarBar();
+
+    try {
+        const smart = await api("api/tickets/smart", { signal: smartAbortCtrl.signal });
+        if (seq !== smartReqSeq) return;
+        smartQueueInfo = smart || { mode: "unresolved", message: "", unresolved_count: 0, tickets: [] };
+        smartQueueLoading = false;
+        renderCalendarBar();
+        renderTickets();
+    } catch (e) {
+        if (e?.name === "AbortError" || seq !== smartReqSeq) return;
+        smartQueueLoading = false;
+        smartQueueError = e?.message || "Failed to load Smart Queue.";
+        renderCalendarBar();
+        console.error("Smart queue load error:", e);
+    }
+}
+
+window.loadSmartQueue = loadSmartQueue;
+window.loadCalendarSummary = loadCalendarSummary;
+window.selectCalendarDate = selectCalendarDate;
+
+async function load({ silent = false } = {}) {
+    // Launch every fetch independently so no slow API ever blocks the dashboard or ticket table.
+    try {
+        loadDashboard();
+        loadAllTickets();
+        loadSmartQueue();
+        loadTeamCoverage();
+        loadPendingTransfers();
+        if (activeWorkspace === "calendar") {
+            loadCalendarSummary(calYear, calMonth, { force: true });
+            if (calSelectedDate) selectCalendarDate(calSelectedDate, calView, false);
         }
     } catch (e) {
         if (!silent) console.error(e);
@@ -838,6 +1082,13 @@ function getFilteredSortedTickets() {
         ageingFilter === "informational"
     ) {
         // Explicit filter for resolved/informational inspects full authorized list.
+        sourceList = allTickets;
+    } else if (
+        smartQueueLoading ||
+        smartQueueError ||
+        !smartQueueInfo.server_time
+    ) {
+        // Show available tickets immediately while Smart Queue calculates or if it fails.
         sourceList = allTickets;
     } else {
         // Smart default queue: all unresolved tickets, else last 2 days resolved fallback.
@@ -1452,7 +1703,6 @@ async function pollSyncJob(jobId) {
 }
 
 async function recoverLatestSyncJob() {
-    if (!currentUser?.is_admin) return;
     try {
         const res = await api("api/sync/gmail/status");
         const job = res?.job || (res?.job_id ? res : null);
@@ -1472,7 +1722,6 @@ $("#dismissSyncBannerBtn")?.addEventListener("click", () => {
 });
 
 $("#syncBtn").onclick = async () => {
-    if (!currentUser?.is_admin) return;
     if (activeSyncJobId) return;
 
     setSyncButtonState(true);
@@ -1590,80 +1839,99 @@ document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && activeDrawerTicketId) closeTicketDrawer();
 });
 
-// Calendar navigation wiring
-$("#calPrevBtn")?.addEventListener("click", () => {
-    calMonth -= 1;
-    if (calMonth < 0) {
-        calMonth = 11;
-        calYear -= 1;
+// Workspace & Dedicated Calendar Navigation (Event Delegation)
+$("#navQueueBtn")?.addEventListener("click", () => switchWorkspace("queue"));
+$("#navCalendarBtn")?.addEventListener("click", () => switchWorkspace("calendar"));
+$("#calReturnQueueBtn")?.addEventListener("click", () => switchWorkspace("queue"));
+
+$("#calPagePrevBtn")?.addEventListener("click", () => {
+    const anchor = calSelectedDate || toIsoDate(new Date(nowUtcMs()));
+    const d = parseIsoDate(anchor);
+    if (calView === "month") {
+        calMonth -= 1;
+        if (calMonth < 0) { calMonth = 11; calYear -= 1; }
+        loadCalendarSummary(calYear, calMonth);
+        renderCalendarPage();
+    } else if (calView === "week") {
+        d.setDate(d.getDate() - 7);
+        const changed = (d.getFullYear() !== calYear || d.getMonth() !== calMonth);
+        calYear = d.getFullYear(); calMonth = d.getMonth();
+        selectCalendarDate(toIsoDate(d), "week", changed);
+    } else {
+        d.setDate(d.getDate() - 1);
+        const changed = (d.getFullYear() !== calYear || d.getMonth() !== calMonth);
+        calYear = d.getFullYear(); calMonth = d.getMonth();
+        selectCalendarDate(toIsoDate(d), "day", changed);
     }
-    loadCalendarSummary(calYear, calMonth);
 });
 
-$("#calNextBtn")?.addEventListener("click", () => {
-    calMonth += 1;
-    if (calMonth > 11) {
-        calMonth = 0;
-        calYear += 1;
+$("#calPageNextBtn")?.addEventListener("click", () => {
+    const anchor = calSelectedDate || toIsoDate(new Date(nowUtcMs()));
+    const d = parseIsoDate(anchor);
+    if (calView === "month") {
+        calMonth += 1;
+        if (calMonth > 11) { calMonth = 0; calYear += 1; }
+        loadCalendarSummary(calYear, calMonth);
+        renderCalendarPage();
+    } else if (calView === "week") {
+        d.setDate(d.getDate() + 7);
+        const changed = (d.getFullYear() !== calYear || d.getMonth() !== calMonth);
+        calYear = d.getFullYear(); calMonth = d.getMonth();
+        selectCalendarDate(toIsoDate(d), "week", changed);
+    } else {
+        d.setDate(d.getDate() + 1);
+        const changed = (d.getFullYear() !== calYear || d.getMonth() !== calMonth);
+        calYear = d.getFullYear(); calMonth = d.getMonth();
+        selectCalendarDate(toIsoDate(d), "day", changed);
     }
-    loadCalendarSummary(calYear, calMonth);
 });
 
-$("#calTodayBtn")?.addEventListener("click", () => {
+$("#calPageTodayBtn")?.addEventListener("click", () => {
     const today = new Date(nowUtcMs());
     const todayIso = toIsoDate(today);
-    const monthChanged = (today.getFullYear() !== calYear || today.getMonth() !== calMonth);
+    const changed = (today.getFullYear() !== calYear || today.getMonth() !== calMonth);
     calYear = today.getFullYear();
     calMonth = today.getMonth();
-    selectCalendarDate(todayIso, "day", monthChanged);
+    selectCalendarDate(todayIso, calView, changed);
 });
 
-$("#calRangeTodayBtn")?.addEventListener("click", () => {
-    const today = new Date(nowUtcMs());
-    const todayIso = toIsoDate(today);
-    const monthChanged = (today.getFullYear() !== calYear || today.getMonth() !== calMonth);
-    calYear = today.getFullYear();
-    calMonth = today.getMonth();
-    selectCalendarDate(todayIso, calView, monthChanged);
-});
-
-$("#calRangePrevBtn")?.addEventListener("click", () => {
-    if (!calSelectedDate) return;
-    const d = parseIsoDate(calSelectedDate);
-    if (calView === "month") d.setMonth(d.getMonth() - 1);
-    else if (calView === "week") d.setDate(d.getDate() - 7);
-    else d.setDate(d.getDate() - 1);
-    const monthChanged = (d.getFullYear() !== calYear || d.getMonth() !== calMonth);
-    calYear = d.getFullYear();
-    calMonth = d.getMonth();
-    selectCalendarDate(toIsoDate(d), calView, monthChanged);
-});
-
-$("#calRangeNextBtn")?.addEventListener("click", () => {
-    if (!calSelectedDate) return;
-    const d = parseIsoDate(calSelectedDate);
-    if (calView === "month") d.setMonth(d.getMonth() + 1);
-    else if (calView === "week") d.setDate(d.getDate() + 7);
-    else d.setDate(d.getDate() + 1);
-    const monthChanged = (d.getFullYear() !== calYear || d.getMonth() !== calMonth);
-    calYear = d.getFullYear();
-    calMonth = d.getMonth();
-    selectCalendarDate(toIsoDate(d), calView, monthChanged);
-});
-
-$$(".cal-view-btn").forEach(btn => {
-    btn.addEventListener("click", () => {
-        const view = btn.dataset.calView || "day";
+$("#calendarWorkspace")?.addEventListener("click", (e) => {
+    const viewBtn = e.target.closest(".cal-view-btn");
+    if (viewBtn) {
+        const view = viewBtn.dataset.calView || "month";
         const anchor = calSelectedDate || toIsoDate(new Date(nowUtcMs()));
         const d = parseIsoDate(anchor);
-        const monthChanged = (d.getFullYear() !== calYear || d.getMonth() !== calMonth);
-        calYear = d.getFullYear();
-        calMonth = d.getMonth();
-        selectCalendarDate(anchor, view, monthChanged);
-    });
+        const changed = (d.getFullYear() !== calYear || d.getMonth() !== calMonth);
+        calYear = d.getFullYear(); calMonth = d.getMonth();
+        selectCalendarDate(anchor, view, changed);
+        return;
+    }
+
+    const dateBtn = e.target.closest("[data-cal-date]");
+    if (dateBtn) {
+        const iso = dateBtn.dataset.calDate;
+        if (!iso) return;
+        const d = parseIsoDate(iso);
+        const changed = (d.getFullYear() !== calYear || d.getMonth() !== calMonth);
+        calYear = d.getFullYear(); calMonth = d.getMonth();
+        selectCalendarDate(iso, calView, changed);
+        return;
+    }
+
+    const ticketBtn = e.target.closest("[data-open-ticket]");
+    if (ticketBtn) {
+        const id = ticketBtn.dataset.openTicket;
+        if (id) openTicketDrawer(id);
+    }
 });
 
-$("#backToQueueBtn")?.addEventListener("click", returnToSmartQueue);
+// Keep ticket-queue inline view buttons opening the dedicated Calendar page cleanly
+$("#calendarBar")?.addEventListener("click", (e) => {
+    const viewBtn = e.target.closest(".cal-view-btn");
+    if (!viewBtn) return;
+    calView = viewBtn.dataset.calView || "month";
+    switchWorkspace("calendar");
+});
 
 async function init() {
     const backBtn = $("#backToAhudBtn");
