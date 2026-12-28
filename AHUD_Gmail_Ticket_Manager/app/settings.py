@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     gmail_credentials_file: str = "credentials.json"
     gmail_token_file: str = "token.json"
     gmail_sync_on_startup: bool = False
+    gmail_sync_stale_minutes: int = 15
     dev_employees: str = "E001:Alex Rivera,E002:Noah Williams,E003:Daniel Kim"
     app_timezone: str = "Asia/Kolkata"
     cache_ttl_seconds: int = 30

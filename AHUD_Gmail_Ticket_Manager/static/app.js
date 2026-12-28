@@ -28,6 +28,11 @@ let activeDrawerTicketId = null;
 let autoRefreshTimer = null;
 let liveTickTimer = null;
 
+// Background Gmail sync polling state
+const SYNC_POLL_MS = 2500;
+let activeSyncJobId = null;
+let syncPollTimer = null;
+
 // Calendar state
 const _initNow = new Date();
 let calYear = _initNow.getFullYear();
@@ -90,7 +95,7 @@ function showWorkspace() {
 
     if (gate) gate.style.display = "none";
     if (ws) ws.style.display = "";
-    if (syncBtn) syncBtn.style.display = "";
+    if (syncBtn) syncBtn.style.display = currentUser?.is_admin ? "" : "none";
     if (refreshBtn) refreshBtn.style.display = "";
 }
 
@@ -1336,32 +1341,165 @@ function stopTimers() {
         clearInterval(liveTickTimer);
         liveTickTimer = null;
     }
+    stopSyncPolling();
 }
 
-$("#syncBtn").onclick = async () => {
+// --------------------------------------------------
+// BACKGROUND GMAIL SYNC UI & POLLING (ADMIN ONLY)
+// --------------------------------------------------
+
+function stopSyncPolling() {
+    if (syncPollTimer) {
+        clearTimeout(syncPollTimer);
+        syncPollTimer = null;
+    }
+}
+
+function setSyncButtonState(isSyncing) {
     const b = $("#syncBtn");
-    b.disabled = true;
-    b.textContent = "Syncing…";
+    if (!b) return;
+    b.disabled = Boolean(isSyncing);
+    b.textContent = isSyncing ? "Syncing..." : "Sync inbox ↗";
+}
+
+function renderSyncBanner(job) {
+    const banner = $("#syncStatusBanner");
+    const spinner = $("#syncSpinner");
+    const titleEl = $("#syncBannerTitle");
+    const msgEl = $("#syncBannerMsg");
+    const progWrap = $("#syncProgressWrap");
+    const progBar = $("#syncProgressBar");
+    const countEl = $("#syncThreadCount");
+    const dismissBtn = $("#dismissSyncBannerBtn");
+
+    if (!banner || !job || job.status === "idle") {
+        if (banner) banner.style.display = "none";
+        return;
+    }
+
+    banner.style.display = "flex";
+    banner.classList.remove("is-running", "is-completed", "is-failed");
+
+    if (job.status === "queued" || job.status === "running") {
+        banner.classList.add("is-running");
+        if (spinner) spinner.style.display = "inline-block";
+        if (dismissBtn) dismissBtn.style.display = "none";
+        if (titleEl) titleEl.textContent = job.status === "queued" ? "Gmail sync queued" : "Gmail sync in progress";
+        if (msgEl) msgEl.textContent = job.progress_message || "Working in the background…";
+
+        const total = Number(job.total_threads);
+        const done = Number(job.processed_threads || 0);
+        if (Number.isFinite(total) && total > 0) {
+            const pct = Math.max(4, Math.min(100, Math.round((done / total) * 100)));
+            if (progWrap) progWrap.style.display = "block";
+            if (progBar) progBar.style.width = `${pct}%`;
+            if (countEl) countEl.textContent = `${done}/${total} threads`;
+        } else {
+            if (progWrap) progWrap.style.display = "none";
+            if (countEl) countEl.textContent = "";
+        }
+        setSyncButtonState(true);
+    } else if (job.status === "completed") {
+        banner.classList.add("is-completed");
+        if (spinner) spinner.style.display = "none";
+        if (progWrap) progWrap.style.display = "none";
+        if (dismissBtn) dismissBtn.style.display = "";
+        if (countEl) countEl.textContent = "";
+        if (titleEl) titleEl.textContent = "Sync completed";
+        if (msgEl) {
+            msgEl.textContent = job.progress_message ||
+                `Sync completed: ${job.created_tickets || 0} new tickets, ${job.replies_attached || 0} replies attached, ${job.duplicates_skipped || 0} duplicates skipped.`;
+        }
+        setSyncButtonState(false);
+    } else if (job.status === "failed") {
+        banner.classList.add("is-failed");
+        if (spinner) spinner.style.display = "none";
+        if (progWrap) progWrap.style.display = "none";
+        if (dismissBtn) dismissBtn.style.display = "";
+        if (countEl) countEl.textContent = "";
+        if (titleEl) titleEl.textContent = "Sync failed";
+        if (msgEl) msgEl.textContent = job.error_message || job.progress_message || "Gmail synchronization failed.";
+        setSyncButtonState(false);
+    }
+}
+
+async function pollSyncJob(jobId) {
+    stopSyncPolling();
+    activeSyncJobId = jobId;
+
+    try {
+        const job = await api(`api/sync/gmail/status/${encodeURIComponent(jobId)}`);
+        renderSyncBanner(job);
+
+        if (job.status === "queued" || job.status === "running") {
+            syncPollTimer = setTimeout(() => pollSyncJob(jobId), SYNC_POLL_MS);
+            return;
+        }
+
+        activeSyncJobId = null;
+        if (job.status === "completed") {
+            await load();
+        }
+    } catch (e) {
+        console.error("Failed polling sync status:", e);
+        activeSyncJobId = null;
+        setSyncButtonState(false);
+        renderSyncBanner({
+            status: "failed",
+            error_message: "Unable to check sync status. Please refresh or retry.",
+        });
+    }
+}
+
+async function recoverLatestSyncJob() {
+    if (!currentUser?.is_admin) return;
+    try {
+        const res = await api("api/sync/gmail/status");
+        const job = res?.job || (res?.job_id ? res : null);
+        if (!job) return;
+        if (job.status === "queued" || job.status === "running") {
+            renderSyncBanner(job);
+            await pollSyncJob(job.job_id);
+        }
+    } catch (e) {
+        console.error("Failed recovering sync job:", e);
+    }
+}
+
+$("#dismissSyncBannerBtn")?.addEventListener("click", () => {
+    const banner = $("#syncStatusBanner");
+    if (banner) banner.style.display = "none";
+});
+
+$("#syncBtn").onclick = async () => {
+    if (!currentUser?.is_admin) return;
+    if (activeSyncJobId) return;
+
+    setSyncButtonState(true);
+    renderSyncBanner({
+        status: "queued",
+        progress_message: "Starting background Gmail synchronization…",
+    });
 
     try {
         await syncAhudEmployees();
         const r = await api("api/sync/gmail", { method: "POST" });
-
-        alert(
-            `Sync complete\n` +
-            `New tickets: ${r.created}\n` +
-            `Replies attached: ${r.replies_attached}\n` +
-            `Auto-resolved: ${r.auto_resolved}\n` +
-            `Information reclassified: ${r.information_reclassified || 0}\n` +
-            `Duplicates skipped: ${r.duplicates_skipped}`
-        );
-
-        await load();
+        const job = r.job || {
+            job_id: r.job_id,
+            status: r.status || "queued",
+            progress_message: r.message || "Queued for synchronization.",
+        };
+        renderSyncBanner(job);
+        if (job.job_id) {
+            await pollSyncJob(job.job_id);
+        }
     } catch (e) {
-        alert("Gmail sync failed: " + e.message);
-    } finally {
-        b.disabled = false;
-        b.textContent = "Sync inbox ↗";
+        activeSyncJobId = null;
+        setSyncButtonState(false);
+        renderSyncBanner({
+            status: "failed",
+            error_message: e?.message || "Could not start Gmail synchronization.",
+        });
     }
 };
 
@@ -1547,6 +1685,7 @@ async function init() {
         showWorkspace();
         await syncAhudEmployees();
         await load();
+        await recoverLatestSyncJob();
         startTimers();
     } catch (e) {
         console.error(e);

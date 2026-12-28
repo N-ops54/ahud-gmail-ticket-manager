@@ -84,3 +84,24 @@ class AuditLog(Base):
     new_value: Mapped[dict] = mapped_column(JSONB, default=dict)
     reason: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class GmailSyncJob(Base):
+    __tablename__ = "gmail_sync_jobs"
+    job_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    status: Mapped[str] = mapped_column(String(20), default="queued", index=True)
+    requested_by: Mapped[str] = mapped_column(String(120), default="")
+    progress_message: Mapped[str] = mapped_column(Text, default="Queued for synchronization.")
+    total_threads: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    processed_threads: Mapped[int] = mapped_column(Integer, default=0)
+    created_tickets: Mapped[int] = mapped_column(Integer, default=0)
+    replies_attached: Mapped[int] = mapped_column(Integer, default=0)
+    duplicates_skipped: Mapped[int] = mapped_column(Integer, default=0)
+    auto_resolved: Mapped[int] = mapped_column(Integer, default=0)
+    information_reclassified: Mapped[int] = mapped_column(Integer, default=0)
+    error_message: Mapped[str] = mapped_column(Text, default="")
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)

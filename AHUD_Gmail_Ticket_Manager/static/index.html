@@ -32,6 +32,23 @@
             </div>
         </header>
 
+        <section id="syncStatusBanner" class="sync-banner" style="display:none;" role="status" aria-live="polite">
+            <div class="sync-banner-main">
+                <span id="syncSpinner" class="sync-spinner" aria-hidden="true"></span>
+                <div class="sync-banner-text">
+                    <strong id="syncBannerTitle">Gmail synchronization</strong>
+                    <span id="syncBannerMsg">Queued…</span>
+                </div>
+            </div>
+            <div class="sync-banner-right">
+                <div id="syncProgressWrap" class="sync-progress-wrap" style="display:none;">
+                    <div id="syncProgressBar" class="sync-progress-bar"></div>
+                </div>
+                <span id="syncThreadCount" class="muted-inline"></span>
+                <button id="dismissSyncBannerBtn" class="mini ghost-btn" type="button" style="display:none;" aria-label="Dismiss sync notification">✕</button>
+            </div>
+        </section>
+
         <section id="authGate" class="card" style="display:none;margin:24px 0;padding:32px;text-align:center;">
             <h2 style="margin:0 0 10px;">TASK-MANAGER-HIS Login Required</h2>
             <p id="authGateMsg" style="margin:0 0 18px;opacity:.85;">Sign in via TASK-MANAGER-HIS (AHUD Hub) and click

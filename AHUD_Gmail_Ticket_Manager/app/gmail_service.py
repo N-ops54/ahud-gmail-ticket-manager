@@ -149,9 +149,21 @@ def _body(payload):
     return _decode(data) if data else ""
 
 
-def fetch_messages():
+def _emit_progress(progress_callback, processed, total, message):
+    if not progress_callback:
+        return
+    try:
+        progress_callback(processed, total, message)
+    except Exception:
+        # Progress reporting must never interrupt Gmail synchronization.
+        pass
+
+
+def fetch_messages(progress_callback=None):
 
     service = gmail_service()
+
+    _emit_progress(progress_callback, 0, None, "Listing Gmail threads…")
 
     result = execute_with_retry(
         service.users().messages().list(
@@ -166,6 +178,14 @@ def fetch_messages():
             item["threadId"]
             for item in result.get("messages", [])
         )
+    )
+
+    total_threads = len(thread_ids)
+    _emit_progress(
+        progress_callback,
+        0,
+        total_threads,
+        f"Found {total_threads} thread(s) to inspect."
     )
 
     cutoff = (
@@ -238,17 +258,18 @@ def fetch_messages():
 
         # Ignore old conversations even if a recent reply
         # caused the conversation to appear in Gmail search.
+        if parsed:
+            first_message_date = datetime.fromisoformat(
+                parsed[0]["date"]
+            )
+            if first_message_date >= cutoff:
+                out.extend(parsed)
 
-        if not parsed:
-            continue
-
-        first_message_date = datetime.fromisoformat(
-            parsed[0]["date"]
+        _emit_progress(
+            progress_callback,
+            index + 1,
+            total_threads,
+            f"Fetched {index + 1} of {total_threads} thread(s)…"
         )
-
-        if first_message_date < cutoff:
-            continue
-
-        out.extend(parsed)
 
     return out

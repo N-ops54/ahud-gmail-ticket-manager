@@ -1193,6 +1193,85 @@ footer {
     }
 }
 
+/* BACKGROUND GMAIL SYNC BANNER */
+
+.sync-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin: 0 0 14px;
+    padding: 10px 14px;
+    border-radius: 14px;
+    background: #fff;
+    border: 1px solid #d7d7d0;
+    font-size: 12px;
+}
+
+.sync-banner.is-running {
+    border-color: #b7b7bc;
+    background: #f8f8f5;
+}
+
+.sync-banner.is-completed {
+    border-color: #b6d072;
+    background: #f3f9e2;
+}
+
+.sync-banner.is-failed {
+    border-color: rgba(255, 36, 66, 0.45);
+    background: #fff2f4;
+}
+
+.sync-banner-main,
+.sync-banner-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+
+.sync-banner-text {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.sync-banner-text strong {
+    font-family: 'Quantico', sans-serif;
+    font-size: 13px;
+}
+
+.sync-spinner {
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    border: 2px solid #d4d4cc;
+    border-top-color: var(--ink);
+    animation: syncSpin 0.8s linear infinite;
+    flex-shrink: 0;
+}
+
+@keyframes syncSpin {
+    to { transform: rotate(360deg); }
+}
+
+.sync-progress-wrap {
+    width: 140px;
+    height: 8px;
+    border-radius: 999px;
+    background: #e5e5de;
+    overflow: hidden;
+}
+
+.sync-progress-bar {
+    height: 100%;
+    width: 0%;
+    background: var(--ink);
+    border-radius: 999px;
+    transition: width 0.3s ease;
+}
+
 /* COMPACT SIDEBAR CALENDAR (REPLACES TEAM COVERAGE) */
 
 .cal-today-btn {

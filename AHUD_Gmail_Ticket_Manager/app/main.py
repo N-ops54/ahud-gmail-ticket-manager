@@ -1,5 +1,6 @@
 
 import json
+import logging
 import calendar as py_calendar
 from pathlib import Path
 from uuid import UUID
@@ -7,28 +8,33 @@ from datetime import datetime, date, time as dt_time, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import (
+    BackgroundTasks,
     FastAPI,
     Depends,
     Header,
     HTTPException,
     Query,
     Request,
+    status as http_status,
 )
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy import select, desc, func, text
 
-from .database import Base, engine, get_db
+from .database import Base, SessionLocal, engine, get_db
 from .settings import settings
-from .models import Ticket, Employee, TransferRequest, AuditLog
+from .models import Ticket, Employee, TransferRequest, AuditLog, GmailSyncJob
 from .schemas import StatusUpdate, AssignRequest, TransferCreate, TransferDecision
 from .gmail_service import fetch_messages
 from .service import ingest_gmail_messages, seed_employees, sync_employees_from_ahud_prod, reassign_stale_tickets_to_ahud_prod
 from .assignment import DEMO_EMPLOYEE_IDS, random_assign_ahud, is_admin_employee
 from .cache import app_cache, make_user_scope_key
 from .ahud_auth import AhudUser, get_current_ahud_user, require_ahud_admin
+
+logger = logging.getLogger("ahud.sync")
 
 
 # --------------------------------------------------
@@ -57,6 +63,11 @@ with engine.begin() as _conn:
     _conn.execute(text("ALTER TABLE employees ADD COLUMN IF NOT EXISTS role VARCHAR(40) DEFAULT 'user';"))
     _conn.execute(text("CREATE INDEX IF NOT EXISTS ix_ticket_received_at ON email_tickets (received_at);"))
     _conn.execute(text("CREATE INDEX IF NOT EXISTS ix_ticket_assignee_status_received ON email_tickets (assignee_id, status, received_at);"))
+    _conn.execute(text("CREATE INDEX IF NOT EXISTS ix_gmail_sync_jobs_created_at ON gmail_sync_jobs (created_at DESC);"))
+    _conn.execute(text(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_gmail_sync_jobs_active "
+        "ON gmail_sync_jobs ((1)) WHERE status IN ('queued', 'running');"
+    ))
 
 
 # --------------------------------------------------
@@ -834,29 +845,254 @@ def get_ticket(
 
 
 # --------------------------------------------------
-# GMAIL SYNC
+# GMAIL BACKGROUND SYNCHRONIZATION
 # --------------------------------------------------
+
+def sync_job_dict(job: GmailSyncJob) -> dict:
+    return {
+        "job_id": str(job.job_id),
+        "status": job.status,
+        "requested_by": job.requested_by,
+        "progress_message": job.progress_message,
+        "total_threads": job.total_threads,
+        "processed_threads": job.processed_threads,
+        "created_tickets": job.created_tickets,
+        "replies_attached": job.replies_attached,
+        "duplicates_skipped": job.duplicates_skipped,
+        "auto_resolved": job.auto_resolved,
+        "information_reclassified": job.information_reclassified,
+        "error_message": job.error_message,
+        "started_at": job.started_at.isoformat() if job.started_at else None,
+        "completed_at": job.completed_at.isoformat() if job.completed_at else None,
+        "heartbeat_at": job.heartbeat_at.isoformat() if job.heartbeat_at else None,
+        "created_at": job.created_at.isoformat() if job.created_at else None,
+    }
+
+
+def _sanitize_sync_error(exc: Exception) -> str:
+    msg = str(exc or "").strip()
+    lower = msg.lower()
+    if any(k in lower for k in ("ratelimit", "quota", "429")):
+        return "Gmail API quota or rate limit exceeded. Please wait a minute and retry."
+    if any(k in lower for k in ("credentials", "token", "oauth", "invalid_grant", "unauthorized")):
+        return "Gmail OAuth authentication failed. Check server credentials/token configuration."
+    if any(k in lower for k in ("psycopg", "sqlalchemy", "database", "connection refused", "password")):
+        return "A database error occurred while processing Gmail synchronization."
+    return msg[:300] or "Gmail synchronization failed unexpectedly."
+
+
+def recover_stale_sync_jobs(db: Session) -> int:
+    """Mark stale queued/running sync jobs as failed so a crashed worker never locks out future syncs."""
+    stale_minutes = max(1, int(getattr(settings, "gmail_sync_stale_minutes", 15)))
+    now_utc = datetime.now(timezone.utc)
+    cutoff = now_utc - timedelta(minutes=stale_minutes)
+
+    active_jobs = db.scalars(
+        select(GmailSyncJob).where(GmailSyncJob.status.in_(("queued", "running")))
+    ).all()
+
+    recovered = 0
+    for job in active_jobs:
+        last_touch = _ensure_utc(job.heartbeat_at) or _ensure_utc(job.started_at) or _ensure_utc(job.created_at)
+        if last_touch and last_touch < cutoff:
+            job.status = "failed"
+            job.progress_message = "Synchronization timed out (stale job recovered)."
+            job.error_message = (
+                f"Job remained in active state for over {stale_minutes} minute(s) without heartbeat. "
+                "Marked as failed so a new synchronization can run."
+            )
+            job.completed_at = now_utc
+            job.heartbeat_at = now_utc
+            recovered += 1
+
+    if recovered:
+        db.commit()
+        logger.warning("Recovered %d stale Gmail sync job(s).", recovered)
+    return recovered
+
+
+def _update_sync_job(job_id: UUID, **fields) -> None:
+    """Commit sync job updates on an independent database session."""
+    db = SessionLocal()
+    try:
+        job = db.get(GmailSyncJob, job_id)
+        if not job:
+            return
+        for key, value in fields.items():
+            setattr(job, key, value)
+        job.heartbeat_at = datetime.now(timezone.utc)
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("Failed updating Gmail sync job %s", job_id)
+    finally:
+        db.close()
+
+
+def run_gmail_sync_job(job_id: UUID) -> None:
+    """Execute Gmail fetch + ticket ingestion completely outside the HTTP request lifecycle."""
+    now_utc = datetime.now(timezone.utc)
+    _update_sync_job(
+        job_id,
+        status="running",
+        started_at=now_utc,
+        progress_message="Starting Gmail synchronization…",
+        error_message="",
+    )
+
+    try:
+        def _progress(processed, total, message):
+            update = {"progress_message": message, "processed_threads": processed}
+            if total is not None:
+                update["total_threads"] = total
+            _update_sync_job(job_id, **update)
+
+        messages = fetch_messages(progress_callback=_progress)
+
+        _update_sync_job(
+            job_id,
+            progress_message=f"Ingesting {len(messages)} message(s) into ticket database…",
+        )
+
+        ingest_db = SessionLocal()
+        try:
+            result = ingest_gmail_messages(ingest_db, messages)
+        finally:
+            ingest_db.close()
+
+        app_cache.invalidate_all("gmail_sync_completed")
+
+        created = int(result.get("created", 0))
+        replies = int(result.get("replies_attached", 0))
+        dups = int(result.get("duplicates_skipped", 0))
+        auto_res = int(result.get("auto_resolved", 0))
+        info_rec = int(result.get("information_reclassified", 0))
+
+        summary_msg = (
+            f"Sync completed: {created} new ticket(s), "
+            f"{replies} replies attached, {dups} duplicates skipped"
+            + (f", {auto_res} auto-resolved." if auto_res else ".")
+        )
+
+        _update_sync_job(
+            job_id,
+            status="completed",
+            completed_at=datetime.now(timezone.utc),
+            created_tickets=created,
+            replies_attached=replies,
+            duplicates_skipped=dups,
+            auto_resolved=auto_res,
+            information_reclassified=info_rec,
+            progress_message=summary_msg,
+        )
+    except Exception as exc:
+        logger.exception("Background Gmail sync job %s failed", job_id)
+        safe_error = _sanitize_sync_error(exc)
+        _update_sync_job(
+            job_id,
+            status="failed",
+            completed_at=datetime.now(timezone.utc),
+            progress_message="Gmail synchronization failed.",
+            error_message=safe_error,
+        )
+
 
 @app.post(
     "/api/sync/gmail",
-    dependencies=[Depends(require_service_key)]
+    status_code=http_status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(require_service_key)],
 )
 def sync_gmail(
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
-    _current_user: AhudUser = Depends(get_current_ahud_user),
+    current_admin: AhudUser = Depends(require_ahud_admin),
 ):
+    recover_stale_sync_jobs(db)
 
+    existing = db.scalar(
+        select(GmailSyncJob)
+        .where(GmailSyncJob.status.in_(("queued", "running")))
+        .order_by(desc(GmailSyncJob.created_at))
+        .limit(1)
+    )
+    if existing:
+        return {
+            "job_id": str(existing.job_id),
+            "status": existing.status,
+            "message": "A Gmail synchronization job is already running.",
+            "already_running": True,
+            "job": sync_job_dict(existing),
+        }
+
+    job = GmailSyncJob(
+        status="queued",
+        requested_by=(current_admin.username or current_admin.email or "admin")[:120],
+        progress_message="Queued for synchronization.",
+        heartbeat_at=datetime.now(timezone.utc),
+    )
+    db.add(job)
     try:
-        messages = fetch_messages()
-        result = ingest_gmail_messages(db, messages)
-        app_cache.invalidate_all("gmail_sync_endpoint")
-        return result
-
-    except Exception as e:
-        raise HTTPException(
-            status_code=502,
-            detail=f"Gmail sync failed: {e}"
+        db.commit()
+        db.refresh(job)
+    except IntegrityError:
+        db.rollback()
+        existing = db.scalar(
+            select(GmailSyncJob)
+            .where(GmailSyncJob.status.in_(("queued", "running")))
+            .order_by(desc(GmailSyncJob.created_at))
+            .limit(1)
         )
+        if existing:
+            return {
+                "job_id": str(existing.job_id),
+                "status": existing.status,
+                "message": "A Gmail synchronization job is already running.",
+                "already_running": True,
+                "job": sync_job_dict(existing),
+            }
+        raise HTTPException(status_code=409, detail="Could not enqueue Gmail sync job due to concurrent request.")
+
+    background_tasks.add_task(run_gmail_sync_job, job.job_id)
+
+    return {
+        "job_id": str(job.job_id),
+        "status": job.status,
+        "message": "Gmail synchronization started.",
+        "already_running": False,
+        "job": sync_job_dict(job),
+    }
+
+
+@app.get("/api/sync/gmail/status")
+def get_latest_gmail_sync_status(
+    db: Session = Depends(get_db),
+    _admin: AhudUser = Depends(require_ahud_admin),
+):
+    recover_stale_sync_jobs(db)
+    job = db.scalar(
+        select(GmailSyncJob)
+        .order_by(desc(GmailSyncJob.created_at))
+        .limit(1)
+    )
+    if not job:
+        return {"status": "idle", "job": None}
+    return {
+        **sync_job_dict(job),
+        "job": sync_job_dict(job),
+    }
+
+
+@app.get("/api/sync/gmail/status/{job_id}")
+def get_gmail_sync_status(
+    job_id: UUID,
+    db: Session = Depends(get_db),
+    _admin: AhudUser = Depends(require_ahud_admin),
+):
+    recover_stale_sync_jobs(db)
+    job = db.get(GmailSyncJob, job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Sync job not found")
+    return sync_job_dict(job)
 
 
 # --------------------------------------------------
