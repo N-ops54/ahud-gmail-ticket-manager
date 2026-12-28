@@ -12,6 +12,7 @@ class Employee(Base):
     __tablename__ = "employees"
     employee_id: Mapped[str] = mapped_column(String(80), primary_key=True)
     display_name: Mapped[str] = mapped_column(String(180))
+    role: Mapped[str] = mapped_column(String(40), default="user")
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     eligible_categories: Mapped[list] = mapped_column(JSONB, default=list)
 
@@ -20,6 +21,8 @@ class Ticket(Base):
     __table_args__ = (
         UniqueConstraint("provider", "provider_thread_id", name="uq_provider_thread"),
         Index("ix_ticket_status_received", "status", "received_at"),
+        Index("ix_ticket_received_at", "received_at"),
+        Index("ix_ticket_assignee_status_received", "assignee_id", "status", "received_at"),
     )
     ticket_uuid: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     provider: Mapped[str] = mapped_column(String(20), default="gmail")

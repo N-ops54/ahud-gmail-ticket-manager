@@ -1,14 +1,17 @@
 
 import json
+import calendar as py_calendar
 from pathlib import Path
 from uuid import UUID
-from datetime import datetime, timezone
+from datetime import datetime, date, time as dt_time, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import (
     FastAPI,
     Depends,
     Header,
     HTTPException,
+    Query,
     Request,
 )
 from fastapi.responses import HTMLResponse
@@ -23,8 +26,24 @@ from .models import Ticket, Employee, TransferRequest, AuditLog
 from .schemas import StatusUpdate, AssignRequest, TransferCreate, TransferDecision
 from .gmail_service import fetch_messages
 from .service import ingest_gmail_messages, seed_employees, sync_employees_from_ahud_prod, reassign_stale_tickets_to_ahud_prod
-from .assignment import DEMO_EMPLOYEE_IDS, random_assign_ahud
+from .assignment import DEMO_EMPLOYEE_IDS, random_assign_ahud, is_admin_employee
+from .cache import app_cache, make_user_scope_key
 from .ahud_auth import AhudUser, get_current_ahud_user, require_ahud_admin
+
+
+# --------------------------------------------------
+# TIMEZONE HELPER
+# --------------------------------------------------
+
+def _get_app_tz():
+    try:
+        return ZoneInfo(settings.app_timezone)
+    except (ZoneInfoNotFoundError, Exception):
+        # Safe fallback for Windows environments without tzdata installed.
+        return timezone(timedelta(hours=5, minutes=30))
+
+
+APP_TZ = _get_app_tz()
 
 
 # --------------------------------------------------
@@ -35,6 +54,9 @@ Base.metadata.create_all(bind=engine)
 with engine.begin() as _conn:
     _conn.execute(text("ALTER TABLE email_tickets ADD COLUMN IF NOT EXISTS resolved_by_email VARCHAR(255);"))
     _conn.execute(text("ALTER TABLE email_tickets ADD COLUMN IF NOT EXISTS resolved_at TIMESTAMPTZ;"))
+    _conn.execute(text("ALTER TABLE employees ADD COLUMN IF NOT EXISTS role VARCHAR(40) DEFAULT 'user';"))
+    _conn.execute(text("CREATE INDEX IF NOT EXISTS ix_ticket_received_at ON email_tickets (received_at);"))
+    _conn.execute(text("CREATE INDEX IF NOT EXISTS ix_ticket_assignee_status_received ON email_tickets (assignee_id, status, received_at);"))
 
 
 # --------------------------------------------------
@@ -267,23 +289,28 @@ def sync_ahud_employees(
 ):
     prod_synced = sync_employees_from_ahud_prod(db)
     if prod_synced > 0:
-        inactive_ids = {
-            e.employee_id
-            for e in db.scalars(select(Employee).where(Employee.active == False)).all()  # noqa: E712
-        } | DEMO_EMPLOYEE_IDS
+        all_emps = db.scalars(select(Employee)).all()
+        emp_by_id = {e.employee_id: e for e in all_emps}
+        # Only reassign demo/unassigned stale tickets; preserve historical admin assignments.
+        demo_ids = {e.employee_id for e in all_emps if e.employee_id in DEMO_EMPLOYEE_IDS} | DEMO_EMPLOYEE_IDS
         stale_tickets = db.scalars(
             select(Ticket).where(
                 Ticket.status != "informational",
-                Ticket.assignee_id.in_(inactive_ids),
+                Ticket.assignee_id.in_(demo_ids),
             )
         ).all()
+        reassigned = 0
         for ticket in stale_tickets:
+            if ticket.assignee_id and is_admin_employee(emp_by_id.get(ticket.assignee_id)):
+                continue
             ticket.assignee_id = None
             ticket.assigned_at = None
-            random_assign_ahud(db, ticket, actor_id="ahud-sync")
-        if stale_tickets:
+            if random_assign_ahud(db, ticket, actor_id="ahud-sync"):
+                reassigned += 1
+        if reassigned:
             db.commit()
-        return {"synced": prod_synced, "source": "hpl_prod", "reassigned": len(stale_tickets)}
+        app_cache.invalidate_all("ahud_employees_sync")
+        return {"synced": prod_synced, "source": "hpl_prod", "reassigned": reassigned}
     return {"synced": 0, "source": "hpl_prod_unavailable"}
 
 
@@ -296,103 +323,82 @@ def dashboard(
     db: Session = Depends(get_db),
     current_user: AhudUser = Depends(get_current_ahud_user),
 ):
-    now_utc = datetime.now(timezone.utc)
-    scope_filters = [] if current_user.is_admin else [Ticket.assignee_id.in_(current_user.assignee_ids)]
+    cache_key = f"dashboard:{make_user_scope_key(current_user)}"
 
-    scoped_tickets = db.scalars(
-        select(Ticket)
-        .where(*scope_filters)
-        .order_by(desc(Ticket.received_at))
-    ).all()
+    def _compute():
+        now_utc = datetime.now(timezone.utc)
+        scope_filters = [] if current_user.is_admin else [Ticket.assignee_id.in_(current_user.assignee_ids)]
 
-    total = 0
-    open_count = 0
-    resolved = 0
-    informational_count = 0
-    overdue_count = 0
-    ageing_count = 0
-    within_sla_count = 0
-    unassigned_count = 0
-    summary_revoke_overdue = 0
-    actionable_tat_values: list[int] = []
-    oldest_open_ticket: Ticket | None = None
-    oldest_open_elapsed: int | None = None
-    cat_counts: dict[str, int] = {}
+        scoped_tickets = db.scalars(
+            select(Ticket)
+            .where(*scope_filters)
+            .order_by(desc(Ticket.received_at))
+        ).all()
 
-    for t in scoped_tickets:
-        cat_counts[t.category_name] = cat_counts.get(t.category_name, 0) + 1
-        tat = compute_tat_metrics(t, now=now_utc)
-        if tat["tat_excluded"]:
-            informational_count += 1
-            continue
-
-        total += 1
-        if t.status == "open":
-            open_count += 1
-            if not t.assignee_id:
-                unassigned_count += 1
-            if tat["sla_status"] == "overdue":
-                overdue_count += 1
-                if t.category_key == "summary_revoke":
-                    summary_revoke_overdue += 1
-            elif tat["sla_status"] == "ageing":
-                ageing_count += 1
-            else:
-                within_sla_count += 1
-
-            elapsed = tat["tat_elapsed_seconds"]
-            if elapsed is not None and (oldest_open_elapsed is None or elapsed > oldest_open_elapsed):
-                oldest_open_elapsed = elapsed
-                oldest_open_ticket = t
-        elif t.status == "resolved":
-            resolved += 1
-
-        if tat["tat_elapsed_seconds"] is not None:
-            actionable_tat_values.append(tat["tat_elapsed_seconds"])
-
-    categories = [{"name": n, "count": c} for n, c in sorted(cat_counts.items(), key=lambda x: (-x[1], x[0]))]
-    latest = scoped_tickets[:8]
-
-    employees_workload = []
-    team_avg_open = 0.0
-    if current_user.is_admin:
-        all_emps = db.scalars(select(Employee).order_by(Employee.display_name)).all()
-        emp_by_id = {e.employee_id: e for e in all_emps}
-
-        buckets: dict[str, dict] = {}
-        for e in all_emps:
-            if not e.active and e.employee_id in DEMO_EMPLOYEE_IDS:
-                continue
-            if e.employee_id in DEMO_EMPLOYEE_IDS:
-                continue
-            buckets[e.employee_id] = {
-                "employee_id": e.employee_id,
-                "display_name": e.display_name,
-                "active": e.active,
-                "assigned": 0,
-                "open": 0,
-                "resolved": 0,
-                "overdue": 0,
-                "ageing": 0,
-                "tat_values": [],
-                "oldest_open_ticket_uuid": None,
-                "oldest_open_subject": None,
-                "oldest_open_received_at": None,
-                "oldest_open_elapsed_seconds": None,
-            }
+        total = 0
+        open_count = 0
+        resolved = 0
+        informational_count = 0
+        overdue_count = 0
+        ageing_count = 0
+        within_sla_count = 0
+        unassigned_count = 0
+        summary_revoke_overdue = 0
+        actionable_tat_values: list[int] = []
+        oldest_open_ticket: Ticket | None = None
+        oldest_open_elapsed: int | None = None
+        cat_counts: dict[str, int] = {}
 
         for t in scoped_tickets:
+            cat_counts[t.category_name] = cat_counts.get(t.category_name, 0) + 1
             tat = compute_tat_metrics(t, now=now_utc)
             if tat["tat_excluded"]:
+                informational_count += 1
                 continue
 
-            eid = t.assignee_id or "__unassigned__"
-            if eid not in buckets:
-                emp_obj = emp_by_id.get(eid) if eid != "__unassigned__" else None
-                buckets[eid] = {
-                    "employee_id": eid,
-                    "display_name": emp_obj.display_name if emp_obj else ("Unassigned" if eid == "__unassigned__" else eid),
-                    "active": emp_obj.active if emp_obj else False,
+            total += 1
+            if t.status == "open":
+                open_count += 1
+                if not t.assignee_id:
+                    unassigned_count += 1
+                if tat["sla_status"] == "overdue":
+                    overdue_count += 1
+                    if t.category_key == "summary_revoke":
+                        summary_revoke_overdue += 1
+                elif tat["sla_status"] == "ageing":
+                    ageing_count += 1
+                else:
+                    within_sla_count += 1
+
+                elapsed = tat["tat_elapsed_seconds"]
+                if elapsed is not None and (oldest_open_elapsed is None or elapsed > oldest_open_elapsed):
+                    oldest_open_elapsed = elapsed
+                    oldest_open_ticket = t
+            elif t.status == "resolved":
+                resolved += 1
+
+            if tat["tat_elapsed_seconds"] is not None:
+                actionable_tat_values.append(tat["tat_elapsed_seconds"])
+
+        categories = [{"name": n, "count": c} for n, c in sorted(cat_counts.items(), key=lambda x: (-x[1], x[0]))]
+        latest = scoped_tickets[:8]
+
+        employees_workload = []
+        team_avg_open = 0.0
+        if current_user.is_admin:
+            all_emps = db.scalars(select(Employee).order_by(Employee.display_name)).all()
+            emp_by_id = {e.employee_id: e for e in all_emps}
+
+            buckets: dict[str, dict] = {}
+            for e in all_emps:
+                if e.employee_id in DEMO_EMPLOYEE_IDS:
+                    continue
+                if is_admin_employee(e) or not e.active:
+                    continue
+                buckets[e.employee_id] = {
+                    "employee_id": e.employee_id,
+                    "display_name": e.display_name,
+                    "active": e.active,
                     "assigned": 0,
                     "open": 0,
                     "resolved": 0,
@@ -405,102 +411,128 @@ def dashboard(
                     "oldest_open_elapsed_seconds": None,
                 }
 
-            b = buckets[eid]
-            b["assigned"] += 1
-            if tat["tat_elapsed_seconds"] is not None:
-                b["tat_values"].append(tat["tat_elapsed_seconds"])
+            for t in scoped_tickets:
+                tat = compute_tat_metrics(t, now=now_utc)
+                if tat["tat_excluded"]:
+                    continue
 
-            if t.status == "open":
-                b["open"] += 1
-                if tat["sla_status"] == "overdue":
-                    b["overdue"] += 1
-                elif tat["sla_status"] == "ageing":
-                    b["ageing"] += 1
-                elapsed = tat["tat_elapsed_seconds"]
-                if elapsed is not None and (
-                    b["oldest_open_elapsed_seconds"] is None
-                    or elapsed > b["oldest_open_elapsed_seconds"]
-                ):
-                    b["oldest_open_elapsed_seconds"] = elapsed
-                    b["oldest_open_ticket_uuid"] = str(t.ticket_uuid)
-                    b["oldest_open_subject"] = t.subject
-                    b["oldest_open_received_at"] = t.received_at.isoformat()
-            elif t.status == "resolved":
-                b["resolved"] += 1
+                eid = t.assignee_id or "__unassigned__"
+                if eid not in buckets:
+                    emp_obj = emp_by_id.get(eid) if eid != "__unassigned__" else None
+                    buckets[eid] = {
+                        "employee_id": eid,
+                        "display_name": emp_obj.display_name if emp_obj else ("Unassigned" if eid == "__unassigned__" else eid),
+                        "active": emp_obj.active if emp_obj else False,
+                        "assigned": 0,
+                        "open": 0,
+                        "resolved": 0,
+                        "overdue": 0,
+                        "ageing": 0,
+                        "tat_values": [],
+                        "oldest_open_ticket_uuid": None,
+                        "oldest_open_subject": None,
+                        "oldest_open_received_at": None,
+                        "oldest_open_elapsed_seconds": None,
+                    }
 
-        active_buckets = [
-            b for eid, b in buckets.items()
-            if eid != "__unassigned__" and b["active"]
-        ]
-        total_active_open = sum(b["open"] for b in active_buckets)
-        team_avg_open = (
-            round(total_active_open / len(active_buckets), 1)
-            if active_buckets
-            else 0.0
-        )
+                b = buckets[eid]
+                b["assigned"] += 1
+                if tat["tat_elapsed_seconds"] is not None:
+                    b["tat_values"].append(tat["tat_elapsed_seconds"])
 
-        for eid, b in buckets.items():
-            # Hide inactive employees with zero tickets to reduce clutter.
-            if eid != "__unassigned__" and not b["active"] and b["assigned"] == 0:
-                continue
-            imbalance = "balanced"
-            if eid != "__unassigned__" and b["active"] and len(active_buckets) >= 2 and total_active_open >= 2:
-                diff = b["open"] - team_avg_open
-                if b["open"] >= team_avg_open + max(2.0, team_avg_open * 0.5):
-                    imbalance = "high"
-                elif b["open"] <= team_avg_open - max(2.0, team_avg_open * 0.5):
-                    imbalance = "low"
-                elif diff >= 1.5 and b["overdue"] >= 2:
-                    imbalance = "high"
+                if t.status == "open":
+                    b["open"] += 1
+                    if tat["sla_status"] == "overdue":
+                        b["overdue"] += 1
+                    elif tat["sla_status"] == "ageing":
+                        b["ageing"] += 1
+                    elapsed = tat["tat_elapsed_seconds"]
+                    if elapsed is not None and (
+                        b["oldest_open_elapsed_seconds"] is None
+                        or elapsed > b["oldest_open_elapsed_seconds"]
+                    ):
+                        b["oldest_open_elapsed_seconds"] = elapsed
+                        b["oldest_open_ticket_uuid"] = str(t.ticket_uuid)
+                        b["oldest_open_subject"] = t.subject
+                        b["oldest_open_received_at"] = t.received_at.isoformat()
+                elif t.status == "resolved":
+                    b["resolved"] += 1
 
-            employees_workload.append({
-                "employee_id": b["employee_id"],
-                "display_name": b["display_name"],
-                "active": b["active"],
-                "assigned": b["assigned"],
-                "open": b["open"],
-                "resolved": b["resolved"],
-                "overdue": b["overdue"],
-                "ageing": b["ageing"],
-                "avg_tat_seconds": _avg_or_none(b["tat_values"]),
-                "oldest_open_ticket_uuid": b["oldest_open_ticket_uuid"],
-                "oldest_open_subject": b["oldest_open_subject"],
-                "oldest_open_received_at": b["oldest_open_received_at"],
-                "oldest_open_elapsed_seconds": b["oldest_open_elapsed_seconds"],
-                "imbalance_status": imbalance,
-            })
-
-        employees_workload.sort(
-            key=lambda x: (
-                0 if x["employee_id"] != "__unassigned__" else 1,
-                -x["overdue"],
-                -x["open"],
-                x["display_name"].lower(),
+            active_buckets = [
+                b for eid, b in buckets.items()
+                if eid != "__unassigned__" and b["active"]
+            ]
+            total_active_open = sum(b["open"] for b in active_buckets)
+            team_avg_open = (
+                round(total_active_open / len(active_buckets), 1)
+                if active_buckets
+                else 0.0
             )
-        )
 
-    return {
-        "total": total,
-        "open": open_count,
-        "resolved": resolved,
-        "informational": informational_count if current_user.is_admin else 0,
-        "overdue": overdue_count,
-        "ageing": ageing_count,
-        "within_sla": within_sla_count,
-        "unassigned": unassigned_count,
-        "summary_revoke_overdue": summary_revoke_overdue,
-        "avg_tat_seconds": _avg_or_none(actionable_tat_values),
-        "oldest_open_received_at": oldest_open_ticket.received_at.isoformat() if oldest_open_ticket else None,
-        "oldest_open_elapsed_seconds": oldest_open_elapsed,
-        "oldest_open_subject": oldest_open_ticket.subject if oldest_open_ticket else None,
-        "resolution_rate": round(resolved * 100 / total) if total else 0,
-        "categories": categories,
-        "latest": [ticket_dict(t, db, now=now_utc) for t in latest],
-        "employees_workload": employees_workload,
-        "team_avg_open": team_avg_open,
-        "server_time": now_utc.isoformat(),
-        "scope": "all" if current_user.is_admin else "assigned",
-    }
+            for eid, b in buckets.items():
+                if eid != "__unassigned__" and not b["active"] and b["assigned"] == 0:
+                    continue
+                imbalance = "balanced"
+                if eid != "__unassigned__" and b["active"] and len(active_buckets) >= 2 and total_active_open >= 2:
+                    diff = b["open"] - team_avg_open
+                    if b["open"] >= team_avg_open + max(2.0, team_avg_open * 0.5):
+                        imbalance = "high"
+                    elif b["open"] <= team_avg_open - max(2.0, team_avg_open * 0.5):
+                        imbalance = "low"
+                    elif diff >= 1.5 and b["overdue"] >= 2:
+                        imbalance = "high"
+
+                employees_workload.append({
+                    "employee_id": b["employee_id"],
+                    "display_name": b["display_name"],
+                    "active": b["active"],
+                    "assigned": b["assigned"],
+                    "open": b["open"],
+                    "resolved": b["resolved"],
+                    "overdue": b["overdue"],
+                    "ageing": b["ageing"],
+                    "avg_tat_seconds": _avg_or_none(b["tat_values"]),
+                    "oldest_open_ticket_uuid": b["oldest_open_ticket_uuid"],
+                    "oldest_open_subject": b["oldest_open_subject"],
+                    "oldest_open_received_at": b["oldest_open_received_at"],
+                    "oldest_open_elapsed_seconds": b["oldest_open_elapsed_seconds"],
+                    "imbalance_status": imbalance,
+                })
+
+            employees_workload.sort(
+                key=lambda x: (
+                    0 if x["employee_id"] != "__unassigned__" else 1,
+                    -x["overdue"],
+                    -x["open"],
+                    x["display_name"].lower(),
+                )
+            )
+
+        return {
+            "total": total,
+            "open": open_count,
+            "resolved": resolved,
+            "informational": informational_count if current_user.is_admin else 0,
+            "overdue": overdue_count,
+            "ageing": ageing_count,
+            "within_sla": within_sla_count,
+            "unassigned": unassigned_count,
+            "summary_revoke_overdue": summary_revoke_overdue,
+            "avg_tat_seconds": _avg_or_none(actionable_tat_values),
+            "oldest_open_received_at": oldest_open_ticket.received_at.isoformat() if oldest_open_ticket else None,
+            "oldest_open_elapsed_seconds": oldest_open_elapsed,
+            "oldest_open_subject": oldest_open_ticket.subject if oldest_open_ticket else None,
+            "resolution_rate": round(resolved * 100 / total) if total else 0,
+            "categories": categories,
+            "latest": [ticket_dict(t, db, now=now_utc) for t in latest],
+            "employees_workload": employees_workload,
+            "team_avg_open": team_avg_open,
+            "server_time": now_utc.isoformat(),
+            "timezone": settings.app_timezone,
+            "scope": "all" if current_user.is_admin else "assigned",
+        }
+
+    return app_cache.get_or_compute(cache_key, _compute)
 
 
 # --------------------------------------------------
@@ -518,37 +550,264 @@ def list_tickets(
     current_user: AhudUser = Depends(get_current_ahud_user),
 ):
 
-    stmt = (
-        select(Ticket)
-        .order_by(desc(Ticket.received_at))
-        .limit(min(limit, 500))
+    cache_key = (
+        f"tickets:{make_user_scope_key(current_user)}:"
+        f"s={status}|c={category}|a={assignee}|q={q}|l={min(limit, 500)}"
     )
 
-    if not current_user.is_admin:
-        stmt = stmt.where(Ticket.assignee_id.in_(current_user.assignee_ids))
-    elif assignee == "__unassigned__" or assignee == "unassigned":
-        stmt = stmt.where(Ticket.assignee_id.is_(None))
-    elif assignee != "all":
-        stmt = stmt.where(Ticket.assignee_id == assignee)
-
-    if status != "all":
-        stmt = stmt.where(Ticket.status == status)
-
-    if category != "all":
-        stmt = stmt.where(Ticket.category_key == category)
-
-    if q:
-        stmt = stmt.where(
-            Ticket.subject.ilike(f"%{q}%")
-            | Ticket.sender.ilike(f"%{q}%")
-            | Ticket.provider_thread_id.ilike(f"%{q}%")
+    def _compute():
+        stmt = (
+            select(Ticket)
+            .order_by(desc(Ticket.received_at))
+            .limit(min(limit, 500))
         )
 
-    now_utc = datetime.now(timezone.utc)
-    return [
-        ticket_dict(t, db, now=now_utc)
-        for t in db.scalars(stmt).all()
-    ]
+        if not current_user.is_admin:
+            stmt = stmt.where(Ticket.assignee_id.in_(current_user.assignee_ids))
+        elif assignee == "__unassigned__" or assignee == "unassigned":
+            stmt = stmt.where(Ticket.assignee_id.is_(None))
+        elif assignee != "all":
+            stmt = stmt.where(Ticket.assignee_id == assignee)
+
+        if status != "all":
+            stmt = stmt.where(Ticket.status == status)
+
+        if category != "all":
+            stmt = stmt.where(Ticket.category_key == category)
+
+        if q:
+            stmt = stmt.where(
+                Ticket.subject.ilike(f"%{q}%")
+                | Ticket.sender.ilike(f"%{q}%")
+                | Ticket.provider_thread_id.ilike(f"%{q}%")
+            )
+
+        now_utc = datetime.now(timezone.utc)
+        return [
+            ticket_dict(t, db, now=now_utc)
+            for t in db.scalars(stmt).all()
+        ]
+
+    return app_cache.get_or_compute(cache_key, _compute)
+
+
+# --------------------------------------------------
+# CALENDAR SUMMARY (NO EMAIL BODIES, ROLE-SCOPED)
+# --------------------------------------------------
+
+def _parse_month_bounds(month_str: str | None) -> tuple[str, datetime, datetime]:
+    now_local = datetime.now(APP_TZ)
+    if not month_str:
+        year, month = now_local.year, now_local.month
+    else:
+        try:
+            parts = month_str.strip().split("-")
+            year, month = int(parts[0]), int(parts[1])
+            if not (1 <= month <= 12 and 2000 <= year <= 2100):
+                raise ValueError("out of range")
+        except Exception:
+            raise HTTPException(status_code=400, detail="month must be in YYYY-MM format")
+
+    last_day = py_calendar.monthrange(year, month)[1]
+    start_local = datetime(year, month, 1, 0, 0, 0, tzinfo=APP_TZ)
+    end_local = datetime(year, month, last_day, 23, 59, 59, 999999, tzinfo=APP_TZ)
+    return f"{year:04d}-{month:02d}", start_local.astimezone(timezone.utc), end_local.astimezone(timezone.utc)
+
+
+def _parse_date_utc_bounds(date_str: str, end_date_str: str | None = None) -> tuple[str, str, datetime, datetime]:
+    try:
+        d_start = date.fromisoformat(date_str.strip())
+    except Exception:
+        raise HTTPException(status_code=400, detail="date must be in YYYY-MM-DD format")
+    if end_date_str:
+        try:
+            d_end = date.fromisoformat(end_date_str.strip())
+        except Exception:
+            raise HTTPException(status_code=400, detail="end_date must be in YYYY-MM-DD format")
+        if d_end < d_start:
+            d_start, d_end = d_end, d_start
+    else:
+        d_end = d_start
+
+    start_local = datetime.combine(d_start, dt_time.min, tzinfo=APP_TZ)
+    end_local = datetime.combine(d_end, dt_time.max, tzinfo=APP_TZ)
+    return d_start.isoformat(), d_end.isoformat(), start_local.astimezone(timezone.utc), end_local.astimezone(timezone.utc)
+
+
+@app.get("/api/calendar/summary")
+def calendar_summary(
+    month: str = Query(default=""),
+    db: Session = Depends(get_db),
+    current_user: AhudUser = Depends(get_current_ahud_user),
+):
+    norm_month, start_utc, end_utc = _parse_month_bounds(month or None)
+    cache_key = f"calendar_summary:{make_user_scope_key(current_user)}:m={norm_month}"
+
+    def _compute():
+        now_utc = datetime.now(timezone.utc)
+        stmt = select(Ticket).where(
+            Ticket.received_at >= start_utc,
+            Ticket.received_at <= end_utc,
+        )
+        if not current_user.is_admin:
+            stmt = stmt.where(Ticket.assignee_id.in_(current_user.assignee_ids))
+
+        tickets = db.scalars(stmt).all()
+        days: dict[str, dict] = {}
+
+        for t in tickets:
+            tat = compute_tat_metrics(t, now=now_utc)
+            local_day = (_ensure_utc(t.received_at) or now_utc).astimezone(APP_TZ).date().isoformat()
+            bucket = days.setdefault(local_day, {
+                "date": local_day,
+                "total": 0,
+                "open": 0,
+                "resolved": 0,
+                "ageing": 0,
+                "overdue": 0,
+                "within_sla": 0,
+                "informational": 0,
+            })
+            if tat["tat_excluded"]:
+                bucket["informational"] += 1
+                continue
+            bucket["total"] += 1
+            if t.status == "resolved":
+                bucket["resolved"] += 1
+            elif t.status == "open":
+                bucket["open"] += 1
+                if tat["sla_status"] == "overdue":
+                    bucket["overdue"] += 1
+                elif tat["sla_status"] == "ageing":
+                    bucket["ageing"] += 1
+                else:
+                    bucket["within_sla"] += 1
+
+        return {
+            "month": norm_month,
+            "timezone": settings.app_timezone,
+            "days": [days[k] for k in sorted(days.keys())],
+            "server_time": now_utc.isoformat(),
+        }
+
+    return app_cache.get_or_compute(cache_key, _compute)
+
+
+# --------------------------------------------------
+# HISTORICAL TICKETS BY DATE (OR WEEK/MONTH RANGE)
+# --------------------------------------------------
+
+@app.get("/api/tickets/history")
+def list_tickets_history(
+    date_str: str = Query(..., alias="date"),
+    end_date: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: AhudUser = Depends(get_current_ahud_user),
+):
+    d_start_iso, d_end_iso, start_utc, end_utc = _parse_date_utc_bounds(date_str, end_date)
+    cache_key = f"tickets_history:{make_user_scope_key(current_user)}:s={d_start_iso}|e={d_end_iso}"
+
+    def _compute():
+        now_utc = datetime.now(timezone.utc)
+        stmt = (
+            select(Ticket)
+            .where(
+                Ticket.received_at >= start_utc,
+                Ticket.received_at <= end_utc,
+            )
+            .order_by(desc(Ticket.received_at))
+        )
+        if not current_user.is_admin:
+            stmt = stmt.where(Ticket.assignee_id.in_(current_user.assignee_ids))
+
+        rows = db.scalars(stmt).all()
+        return {
+            "date": d_start_iso,
+            "end_date": d_end_iso,
+            "timezone": settings.app_timezone,
+            "count": len(rows),
+            "tickets": [ticket_dict(t, db, now=now_utc) for t in rows],
+            "server_time": now_utc.isoformat(),
+        }
+
+    return app_cache.get_or_compute(cache_key, _compute)
+
+
+# --------------------------------------------------
+# SMART DEFAULT TICKET QUEUE
+# --------------------------------------------------
+
+@app.get("/api/tickets/smart")
+def smart_tickets(
+    fallback_days: int = Query(default=2, ge=1, le=30),
+    db: Session = Depends(get_db),
+    current_user: AhudUser = Depends(get_current_ahud_user),
+):
+    cache_key = f"tickets_smart:{make_user_scope_key(current_user)}:fd={fallback_days}"
+
+    def _compute():
+        now_utc = datetime.now(timezone.utc)
+        scope_filters = [] if current_user.is_admin else [Ticket.assignee_id.in_(current_user.assignee_ids)]
+
+        open_rows = db.scalars(
+            select(Ticket)
+            .where(
+                Ticket.status == "open",
+                Ticket.category_key != "information",
+                *scope_filters,
+            )
+            .order_by(desc(Ticket.received_at))
+        ).all()
+
+        if open_rows:
+            return {
+                "mode": "unresolved",
+                "unresolved_count": len(open_rows),
+                "fallback_days": fallback_days,
+                "message": f"Showing all {len(open_rows)} unresolved ticket(s) across all dates.",
+                "tickets": [ticket_dict(t, db, now=now_utc) for t in open_rows],
+                "server_time": now_utc.isoformat(),
+            }
+
+        today_local = now_utc.astimezone(APP_TZ).date()
+        window_start_local = datetime.combine(
+            today_local - timedelta(days=fallback_days - 1),
+            dt_time.min,
+            tzinfo=APP_TZ,
+        )
+        window_start_utc = window_start_local.astimezone(timezone.utc)
+
+        resolved_rows = db.scalars(
+            select(Ticket)
+            .where(
+                Ticket.status == "resolved",
+                Ticket.category_key != "information",
+                Ticket.received_at >= window_start_utc,
+                *scope_filters,
+            )
+            .order_by(desc(Ticket.received_at))
+        ).all()
+
+        if resolved_rows:
+            return {
+                "mode": "resolved_fallback",
+                "unresolved_count": 0,
+                "fallback_days": fallback_days,
+                "message": f"All caught up on open tickets. Showing {len(resolved_rows)} resolved ticket(s) from the last {fallback_days} days.",
+                "tickets": [ticket_dict(t, db, now=now_utc) for t in resolved_rows],
+                "server_time": now_utc.isoformat(),
+            }
+
+        return {
+            "mode": "empty",
+            "unresolved_count": 0,
+            "fallback_days": fallback_days,
+            "message": "No pending tickets. All caught up!",
+            "tickets": [],
+            "server_time": now_utc.isoformat(),
+        }
+
+    return app_cache.get_or_compute(cache_key, _compute)
 
 
 # --------------------------------------------------
@@ -590,6 +849,7 @@ def sync_gmail(
     try:
         messages = fetch_messages()
         result = ingest_gmail_messages(db, messages)
+        app_cache.invalidate_all("gmail_sync_endpoint")
         return result
 
     except Exception as e:
@@ -642,11 +902,24 @@ def update_status(
     )
 
     old = t.status
+    old_resolved_at = t.resolved_at.isoformat() if t.resolved_at else None
+    old_resolved_by = t.resolved_by_email
+    action_name = "manual_status_change"
+    old_audit = {"status": old}
+    new_audit = {"status": payload.status}
+
     t.status = payload.status
     if payload.status == "resolved":
         t.resolved_by_email = resolver_email
         t.resolved_at = datetime.now(timezone.utc)
+        new_audit["resolved_at"] = t.resolved_at.isoformat()
+        new_audit["resolved_by_email"] = t.resolved_by_email
     elif payload.status == "open":
+        if old == "resolved":
+            action_name = "ticket_reopened"
+            old_audit["resolved_at"] = old_resolved_at
+            old_audit["resolved_by_email"] = old_resolved_by
+            # Preserve original received_at & assignee_id; TAT resumes from received_at.
         t.resolved_by_email = None
         t.resolved_at = None
 
@@ -654,14 +927,15 @@ def update_status(
         AuditLog(
             ticket_uuid=t.ticket_uuid,
             actor_id=actor,
-            action="manual_status_change",
-            old_value={"status": old},
-            new_value={"status": t.status},
-            reason=payload.reason
+            action=action_name,
+            old_value=old_audit,
+            new_value=new_audit,
+            reason=payload.reason or ("Ticket reopened from dashboard" if action_name == "ticket_reopened" else "")
         )
     )
 
     db.commit()
+    app_cache.invalidate_all(action_name)
 
     return ticket_dict(t, db)
 
@@ -687,6 +961,12 @@ def assign_ticket(
             detail="Ticket or active employee not found"
         )
 
+    if is_admin_employee(emp):
+        raise HTTPException(
+            status_code=400,
+            detail="Administrators cannot be assigned tickets."
+        )
+
     old = t.assignee_id
     t.assignee_id = emp.employee_id
     t.assigned_at = datetime.now(timezone.utc)
@@ -703,6 +983,7 @@ def assign_ticket(
     )
 
     db.commit()
+    app_cache.invalidate_all("manual_reassignment")
 
     return ticket_dict(t, db)
 
@@ -836,6 +1117,12 @@ def decide_transfer(
                 detail="Target employee is not active"
             )
 
+        if is_admin_employee(emp):
+            raise HTTPException(
+                status_code=400,
+                detail="Administrators cannot be assigned tickets."
+            )
+
         t.assignee_id = emp.employee_id
         t.assigned_at = datetime.now(timezone.utc)
         tr.status = "approved"
@@ -859,6 +1146,7 @@ def decide_transfer(
     )
 
     db.commit()
+    app_cache.invalidate_all(f"transfer_{tr.status}")
 
     return {
         "id": tr.id,
@@ -887,17 +1175,24 @@ def categories(_current_user: AhudUser = Depends(get_current_ahud_user)):
 
 @app.get("/api/employees")
 def employees(
+    include_admins: bool = Query(default=False),
     db: Session = Depends(get_db),
     _current_user: AhudUser = Depends(get_current_ahud_user),
 ):
+    rows = db.scalars(
+        select(Employee).order_by(Employee.display_name)
+    ).all()
 
-    return [
-        {
+    result = []
+    for e in rows:
+        is_adm = is_admin_employee(e)
+        if is_adm and not include_admins:
+            continue
+        result.append({
             "employee_id": e.employee_id,
             "display_name": e.display_name,
-            "active": e.active
-        }
-        for e in db.scalars(
-            select(Employee).order_by(Employee.display_name)
-        ).all()
-    ]
+            "role": (getattr(e, "role", None) or "user"),
+            "is_admin": is_adm,
+            "active": e.active,
+        })
+    return result

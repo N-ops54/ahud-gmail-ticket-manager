@@ -5,7 +5,8 @@ from sqlalchemy import create_engine, select, func, text
 
 from .models import Ticket, ProcessedMessage, AuditLog, Employee
 from .classifier import classify, resolution_match
-from .assignment import round_robin_assign, random_assign_ahud
+from .assignment import round_robin_assign, random_assign_ahud, is_admin_employee, ADMIN_ROLES
+from .cache import app_cache
 from .settings import settings
 
 
@@ -50,7 +51,7 @@ def sync_employees_from_ahud_prod(db):
     prod_url = (settings.ahud_prod_database_url or "").strip()
     if not prod_url:
         return 0
-    excluded_roles = {"admin", "l2_admin", "l2"}
+    excluded_roles = ADMIN_ROLES | {"l2"}
     try:
         prod_engine = create_engine(prod_url, pool_pre_ping=True)
         with prod_engine.connect() as conn:
@@ -67,27 +68,30 @@ def sync_employees_from_ahud_prod(db):
         uname = (r[0] or r[1] or "").strip()
         if not uname:
             continue
-        role_lower = (r[2] or "").strip().lower()
+        role_lower = (r[2] or "user").strip().lower()
         is_active = r[3]
-        if (is_active is False) or (role_lower in excluded_roles):
-            continue
         emp_id = uname[:80]
         display = uname[:180]
-        active_ids.add(emp_id)
+        is_assignable = (is_active is not False) and (role_lower not in excluded_roles)
+        if is_assignable:
+            active_ids.add(emp_id)
         emp = db.get(Employee, emp_id)
         if emp is None:
             db.add(
                 Employee(
                     employee_id=emp_id,
                     display_name=display,
-                    active=True,
+                    role=role_lower[:40],
+                    active=is_assignable,
                     eligible_categories=[],
                 )
             )
         else:
             emp.display_name = display
-            emp.active = True
-        synced += 1
+            emp.role = role_lower[:40]
+            emp.active = is_assignable
+        if is_assignable:
+            synced += 1
 
     if synced > 0:
         # Deactivate any employee not in active hpl_prod L1 users (e.g. demo or hpl_dev or admin/L2)
@@ -96,21 +100,24 @@ def sync_employees_from_ahud_prod(db):
             if emp.employee_id not in active_ids:
                 emp.active = False
         db.commit()
+        app_cache.invalidate_all("employees_synced")
 
     return synced
 
 
 def reassign_stale_tickets_to_ahud_prod(db):
     """
-    Reassign any non-informational tickets whose assignee_id is missing or
-    no longer an active non-admin L1 hpl_prod employee (e.g. demo E001-E003,
-    hpl_dev, admin, l2_admin, or l2 users).
+    Reassign only non-informational tickets whose assignee_id is missing or
+    points to a demo placeholder (E001-E003). Historical tickets assigned to
+    administrators are strictly preserved and never silently reassigned.
     """
     sync_employees_from_ahud_prod(db)
+    all_emps = db.scalars(select(Employee)).all()
+    emp_by_id = {e.employee_id: e for e in all_emps}
     active_ids = {
         e.employee_id
-        for e in db.scalars(select(Employee).where(Employee.active == True)).all()  # noqa: E712
-        if e.employee_id not in {"E001", "E002", "E003"}
+        for e in all_emps
+        if e.active and not is_admin_employee(e) and e.employee_id not in {"E001", "E002", "E003"}
     }
     if not active_ids:
         return 0
@@ -118,12 +125,16 @@ def reassign_stale_tickets_to_ahud_prod(db):
     tickets = db.scalars(select(Ticket).where(Ticket.status != "informational")).all()
     reassigned = 0
     for ticket in tickets:
+        # Never automatically reassign historical tickets currently assigned to an admin.
+        if ticket.assignee_id and is_admin_employee(emp_by_id.get(ticket.assignee_id)):
+            continue
         if not ticket.assignee_id or ticket.assignee_id not in active_ids:
             if random_assign_ahud(db, ticket, actor_id="system-cleanup"):
                 reassigned += 1
 
     if reassigned > 0:
         db.commit()
+        app_cache.invalidate_all("stale_tickets_reassigned")
     return reassigned
 
 
@@ -275,6 +286,9 @@ def ingest_gmail_messages(db, messages):
             auto_resolved += 1
 
     db.commit()
+
+    if created or replies or auto_resolved or information_reclassified:
+        app_cache.invalidate_all("gmail_sync")
 
     return {
         "created": created,

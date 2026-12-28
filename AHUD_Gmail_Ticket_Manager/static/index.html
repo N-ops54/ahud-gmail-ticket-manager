@@ -109,11 +109,27 @@
                     </div>
                 </div>
 
-                <!-- Team Coverage -->
-                <div class="overview-section" id="teamCoverageSection">
-                    <div class="cardhead">Team coverage <span>ASSIGNEES</span></div>
-                    <div id="teamDots" class="avatars"><b>AHUD team</b></div>
-                    <p class="section-note" id="teamCoverageNote">Random HUD assignment (non-admin)</p>
+                <!-- Calendar (replaces Team Coverage) -->
+                <div class="overview-section" id="calendarSection" aria-label="Ticket Calendar">
+                    <div class="cardhead">
+                        <span>Calendar</span>
+                        <button id="calTodayBtn" class="cal-today-btn" type="button" title="Jump to today">Today</button>
+                    </div>
+                    <div class="cal-nav">
+                        <button id="calPrevBtn" class="cal-nav-btn" type="button" aria-label="Previous month">‹</button>
+                        <strong id="calMonthLabel" class="cal-month-label">—</strong>
+                        <button id="calNextBtn" class="cal-nav-btn" type="button" aria-label="Next month">›</button>
+                    </div>
+                    <div class="cal-weekdays" aria-hidden="true">
+                        <span>Su</span><span>Mo</span><span>Tu</span><span>We</span><span>Th</span><span>Fr</span><span>Sa</span>
+                    </div>
+                    <div id="calGrid" class="cal-grid" role="grid" aria-label="Monthly ticket activity"></div>
+                    <div class="cal-legend" aria-label="Calendar status legend">
+                        <span><i class="cal-dot dot-within"></i>Within</span>
+                        <span><i class="cal-dot dot-ageing"></i>Ageing</span>
+                        <span><i class="cal-dot dot-overdue"></i>Overdue</span>
+                        <span><i class="cal-dot dot-resolved"></i>Resolved</span>
+                    </div>
                 </div>
 
                 <!-- Resolution Policy & SLA Rules -->
@@ -212,12 +228,31 @@
                 <section class="tickets card" aria-label="Ticket Queue">
                     <div class="tickethead">
                         <div>
-                            <span class="eyebrow">WORKSPACE</span>
-                            <h2>Ticket queue <span id="visibleTicketCount" class="count-chip">0</span></h2>
+                            <span class="eyebrow" id="queueEyebrow">WORKSPACE</span>
+                            <h2><span id="queueTitle">Ticket queue</span> <span id="visibleTicketCount" class="count-chip">0</span></h2>
                         </div>
                         <div class="queue-meta">
                             <span id="lastRefreshed" class="muted-inline">Updated —</span>
                             <button id="resetFiltersBtn" class="mini ghost-btn" type="button">Reset filters</button>
+                        </div>
+                    </div>
+
+                    <!-- Calendar / Smart Queue Status & Navigation Bar -->
+                    <div id="calendarBar" class="calendar-bar" aria-label="Queue mode and calendar navigation">
+                        <div class="calendar-bar-left">
+                            <span id="queueModeBadge" class="cal-mode-badge">Smart queue</span>
+                            <span id="queueModeNote" class="muted-inline">Loading queue…</span>
+                        </div>
+                        <div class="calendar-bar-right">
+                            <div class="cal-view-switch" role="group" aria-label="Calendar view mode">
+                                <button class="cal-view-btn" type="button" data-cal-view="day">Day</button>
+                                <button class="cal-view-btn" type="button" data-cal-view="week">Week</button>
+                                <button class="cal-view-btn" type="button" data-cal-view="month">Month</button>
+                            </div>
+                            <button id="calRangePrevBtn" class="mini ghost-btn" type="button" style="display:none;" aria-label="Previous period">‹ Prev</button>
+                            <button id="calRangeTodayBtn" class="mini ghost-btn" type="button" style="display:none;">Today</button>
+                            <button id="calRangeNextBtn" class="mini ghost-btn" type="button" style="display:none;" aria-label="Next period">Next ›</button>
+                            <button id="backToQueueBtn" class="mini" type="button" style="display:none;">← Default queue</button>
                         </div>
                     </div>
 

@@ -19,6 +19,8 @@ class Settings(BaseSettings):
     gmail_token_file: str = "token.json"
     gmail_sync_on_startup: bool = False
     dev_employees: str = "E001:Alex Rivera,E002:Noah Williams,E003:Daniel Kim"
+    app_timezone: str = "Asia/Kolkata"
+    cache_ttl_seconds: int = 30
     model_config = SettingsConfigDict(env_file=str(BASE_DIR / ".env"), extra="ignore")
 
 settings = Settings()
