@@ -34,7 +34,11 @@ let activeSyncJobId = null;
 let syncPollTimer = null;
 
 // Workspace navigation & Calendar state
-let activeWorkspace = "queue"; // "queue" | "calendar"
+let activeWorkspace = "queue"; // queue, calendar, admin view tabs
+let fullQueueMode = false;
+let adminTicketView = false;
+let assignmentExclusions = [];
+let exclusionSearchSeq = 0;
 const _initNow = new Date();
 let calYear = _initNow.getFullYear();
 let calMonth = _initNow.getMonth(); // 0-indexed
@@ -384,32 +388,52 @@ function renderCalendarStatus() {
 }
 
 function switchWorkspace(target) {
-    activeWorkspace = target === "calendar" ? "calendar" : "queue";
+    activeWorkspace = target;
+    if (!["queue", "calendar", "ticket-queue", "admin-assignees", "admin-tickets", "admin-approvals"].includes(activeWorkspace)) activeWorkspace = "queue";
+    if (activeWorkspace === "queue") { calMode = "smart"; fullQueueMode = false; adminTicketView = false; }
+    if (activeWorkspace === "admin-tickets") { calMode = "smart"; fullQueueMode = false; adminTicketView = true; }
+    if (activeWorkspace === "admin-assignees" || activeWorkspace === "admin-approvals") { fullQueueMode = false; adminTicketView = false; }
+    if (activeWorkspace === "calendar") { fullQueueMode = false; adminTicketView = false; }
+    if (activeWorkspace === "ticket-queue") { activeWorkspace = "queue"; calMode = "smart"; fullQueueMode = true; adminTicketView = false; }
     const ws = $("#workspace");
     const calWs = $("#calendarWorkspace");
-    const navQueue = $("#navQueueBtn");
-    const navCal = $("#navCalendarBtn");
-
-    if (ws) ws.style.display = activeWorkspace === "queue" ? "" : "none";
+    const navMap = {
+        "#navQueueBtn": activeWorkspace === "queue" && !fullQueueMode,
+        "#navTicketQueueBtn": activeWorkspace === "queue" && fullQueueMode,
+        "#navCalendarBtn": activeWorkspace === "calendar",
+        "#navAssigneesBtn": activeWorkspace === "admin-assignees",
+        "#navAdminTicketsBtn": activeWorkspace === "admin-tickets",
+        "#navApprovalsBtn": activeWorkspace === "admin-approvals",
+    };
+    if (ws) ws.style.display = activeWorkspace === "calendar" ? "none" : "";
     if (calWs) calWs.style.display = activeWorkspace === "calendar" ? "flex" : "none";
-    if (navQueue) {
-        navQueue.classList.toggle("active", activeWorkspace === "queue");
-        navQueue.setAttribute("aria-current", activeWorkspace === "queue" ? "page" : "false");
-    }
-    if (navCal) {
-        navCal.classList.toggle("active", activeWorkspace === "calendar");
-        navCal.setAttribute("aria-current", activeWorkspace === "calendar" ? "page" : "false");
-    }
+    Object.entries(navMap).forEach(([selector, selected]) => {
+        const el = $(selector);
+        if (el) { el.classList.toggle("active", selected); el.setAttribute("aria-current", selected ? "page" : "false"); }
+    });
+    const isAdmin = Boolean(currentUser?.is_admin);
+    const workload = $("#workloadSection");
+    const transfers = $("#transferSection");
+    const ticketList = $("#ticketQueueSection");
+    if (workload) workload.style.display = isAdmin && activeWorkspace === "admin-assignees" ? "" : "none";
+    if (transfers) transfers.style.display = isAdmin && activeWorkspace === "admin-approvals" ? "" : "none";
+    if (ticketList) ticketList.style.display = ["queue", "admin-tickets"].includes(activeWorkspace) ? "" : "none";
+    if (!isAdmin && activeWorkspace.startsWith("admin-")) switchWorkspace("queue");
 
     if (activeWorkspace === "calendar") {
         // Lazy-load calendar without triggering Gmail sync or reloading dashboard.
         if (!calSelectedDate) calSelectedDate = toIsoDate(new Date(nowUtcMs()));
         loadCalendarSummary(calYear, calMonth);
         selectCalendarDate(calSelectedDate, calView, false);
+    } else if (activeWorkspace === "admin-assignees") {
+        loadAssignmentExclusions();
+        renderWorkloadTable(dashboardData || {});
+        renderTickets();
     } else {
         // Keep queue filters/sorting intact and simply ensure UI reflects latest state.
         renderCalendarBar();
         renderTickets();
+        renderEmployeeFilterNotice();
     }
 }
 
@@ -528,7 +552,7 @@ function renderCalendarPage() {
         } else if (calHistoryError) {
             content.innerHTML = `<div class="cal-inline-status is-error"><span>${esc(calHistoryError)}</span><button class="mini ghost-btn" type="button" onclick="selectCalendarDate('${esc(calSelectedDate || todayIso)}', 'day', false)">Retry</button></div>`;
         } else if (!calHistoryTickets.length) {
-            content.innerHTML = `<p class="section-note">No tickets received on ${esc(formatReadableDate(calSelectedDate || todayIso))}.</p>`;
+            content.innerHTML = `<p class="section-note">No tickets received on this date.</p>`;
         } else {
             content.innerHTML = `<div class="cal-detail-list">${calHistoryTickets.map(renderCalTicketCard).join("")}</div>`;
         }
@@ -609,7 +633,7 @@ function renderCalendarDetailPanel() {
     ].join("");
 
     if (!calHistoryTickets.length) {
-        listEl.innerHTML = `<p class="section-note">No tickets received in this range.</p>`;
+        listEl.innerHTML = `<p class="section-note">No tickets received on this date.</p>`;
         return;
     }
 
@@ -621,6 +645,7 @@ async function selectCalendarDate(isoDate, view = calView, reloadMonth = false) 
     calSelectedDate = isoDate;
     const range = getRangeForView(isoDate, calView);
     calHistoryRange = range;
+    calHistoryTickets = [];
 
     if (calHistoryAbortCtrl) {
         try { calHistoryAbortCtrl.abort(); } catch { }
@@ -680,7 +705,13 @@ function renderCalendarBar() {
     if (backBtn) backBtn.style.display = "none";
 
     if (badge) {
-        if (smartQueueLoading) {
+        if (adminTicketView) {
+            badge.textContent = "Admin Ticket View";
+            badge.className = "cal-mode-badge";
+        } else if (fullQueueMode) {
+            badge.textContent = "Ticket Queue";
+            badge.className = "cal-mode-badge";
+        } else if (smartQueueLoading) {
             badge.textContent = "Calculating…";
             badge.className = "cal-mode-badge";
         } else if (smartQueueError) {
@@ -699,7 +730,11 @@ function renderCalendarBar() {
     }
 
     if (note) {
-        if (smartQueueLoading) {
+        if (adminTicketView) {
+            note.textContent = "All tickets; use search and filters to narrow the list.";
+        } else if (fullQueueMode) {
+            note.textContent = "All tickets assigned to your account.";
+        } else if (smartQueueLoading) {
             note.innerHTML = `Updating Smart Queue… (showing available tickets)`;
         } else if (smartQueueError) {
             note.innerHTML = `<span class="tat-overdue-text">${esc(smartQueueError)}</span> <button class="mini ghost-btn" type="button" onclick="loadSmartQueue()">Retry</button>`;
@@ -739,6 +774,61 @@ async function loadPendingTransfers() {
         pendingTransfers = [];
     }
 }
+
+async function loadAssignmentExclusions() {
+    if (!currentUser?.is_admin) return;
+    const rowsEl = $("#exclusionList");
+    try {
+        assignmentExclusions = await api("api/admin/assignment-exclusions");
+        if (rowsEl) rowsEl.innerHTML = assignmentExclusions.length
+            ? assignmentExclusions.map(emp => `<div class="exclusion-row"><div><strong>${esc(emp.display_name)}</strong><small>${esc(emp.employee_id)}</small></div><button class="mini btn-danger" type="button" onclick="removeAssignmentExclusion('${esc(emp.employee_id)}')">Remove</button></div>`).join("")
+            : `<p class="section-note">No employees are excluded from automatic assignment.</p>`;
+    } catch (e) {
+        if (rowsEl) rowsEl.innerHTML = `<p class="section-note">Could not load exclusions: ${esc(e.message)}</p>`;
+    }
+}
+
+async function searchExclusionEmployees(query = "") {
+    const seq = ++exclusionSearchSeq;
+    const target = $("#exclusionSearchResults");
+    if (!target) return;
+    target.innerHTML = `<p class="section-note">Searching active AHUD employees…</p>`;
+    try {
+        const rows = await api(`api/admin/assignment-exclusions/employees?q=${encodeURIComponent(query)}`);
+        if (seq !== exclusionSearchSeq) return;
+        const excluded = new Set(assignmentExclusions.map(emp => emp.employee_id));
+        target.innerHTML = rows.length ? rows.map(emp => `
+            <div class="exclusion-row"><div><strong>${esc(emp.display_name)}</strong><small>${esc(emp.employee_id)}</small></div>
+            <button class="mini" type="button" ${excluded.has(emp.employee_id) ? "disabled" : ""} onclick="addAssignmentExclusion('${esc(emp.employee_id)}')">${excluded.has(emp.employee_id) ? "Excluded" : "Exclude"}</button></div>
+        `).join("") : `<p class="section-note">No active employees match this search.</p>`;
+    } catch (e) {
+        if (seq === exclusionSearchSeq) target.innerHTML = `<p class="section-note">Search failed: ${esc(e.message)}</p>`;
+    }
+}
+
+window.addAssignmentExclusion = async (employeeId) => {
+    const status = $("#exclusionModalStatus");
+    try {
+        const result = await api(`api/admin/assignment-exclusions/${encodeURIComponent(employeeId)}`, { method: "POST" });
+        if (status) status.textContent = result.message || "Employee added to exclusions.";
+        await loadAssignmentExclusions();
+        await searchExclusionEmployees($("#exclusionSearch")?.value || "");
+    } catch (e) {
+        if (status) status.textContent = `Could not add employee: ${e.message}`;
+    }
+};
+
+window.removeAssignmentExclusion = async (employeeId) => {
+    const status = $("#exclusionStatus");
+    try {
+        const result = await api(`api/admin/assignment-exclusions/${encodeURIComponent(employeeId)}`, { method: "DELETE" });
+        if (status) status.textContent = result.message || "Employee removed from exclusions.";
+        await loadAssignmentExclusions();
+        if ($("#exclusionModal").style.display !== "none") await searchExclusionEmployees($("#exclusionSearch")?.value || "");
+    } catch (e) {
+        if (status) status.textContent = `Could not remove employee: ${e.message}`;
+    }
+};
 
 async function loadDashboard() {
     const seq = ++dashboardReqSeq;
@@ -840,7 +930,9 @@ function applyRoleVisibility() {
     const scopeBadge = $("#scopeBadge");
     const teamNote = $("#teamCoverageNote");
 
-    if (workloadSection) workloadSection.style.display = isAdmin ? "" : "none";
+    if (workloadSection) workloadSection.style.display = isAdmin && activeWorkspace === "admin-assignees" ? "" : "none";
+    const adminNav = $("#adminNavTabs");
+    if (adminNav) adminNav.style.display = isAdmin ? "" : "none";
     if (employeeFilter) employeeFilter.style.display = isAdmin ? "" : "none";
     if (chipUnassigned) chipUnassigned.style.display = isAdmin ? "" : "none";
     if (unassignedMetricRow) unassignedMetricRow.style.display = isAdmin ? "" : "none";
@@ -850,6 +942,7 @@ function applyRoleVisibility() {
     // Update quick filter label for non-admin users
     const myOpenBtn = document.querySelector('[data-quick="my_open"]');
     if (myOpenBtn) myOpenBtn.textContent = isAdmin ? "My Open" : "Open";
+    renderEmployeeFilterNotice();
 }
 
 function populateCategoryFilter() {
@@ -979,10 +1072,26 @@ function renderWorkloadTable(d) {
 window.filterByEmployee = (employeeId) => {
     const sel = $("#employeeFilter");
     if (!sel) return;
-    sel.value = (sel.value === employeeId) ? "all" : employeeId;
+    if (![...sel.options].some(option => option.value === employeeId)) {
+        const workload = (dashboardData?.employees_workload || []).find(emp => emp.employee_id === employeeId);
+        if (workload) sel.add(new Option(workload.display_name, employeeId));
+    }
+    sel.value = employeeId;
     renderWorkloadTable(dashboardData || {});
+    switchWorkspace("admin-tickets");
+    renderEmployeeFilterNotice();
     renderTickets();
 };
+
+function renderEmployeeFilterNotice() {
+    const notice = $("#employeeFilterNotice");
+    const sel = $("#employeeFilter");
+    const text = $("#activeEmployeeFilterText");
+    const id = sel?.value || "all";
+    if (!notice || !currentUser?.is_admin) return;
+    notice.style.display = activeWorkspace === "admin-tickets" && id !== "all" ? "flex" : "none";
+    if (text && id !== "all") text.textContent = `Employee filter: ${sel.options[sel.selectedIndex]?.text || id} (${id})`;
+}
 
 // --------------------------------------------------
 // RENDER ADMIN PENDING TRANSFER REQUESTS
@@ -994,13 +1103,13 @@ function renderPendingTransfers() {
     const countEl = $("#pendingTransferCount");
     if (!sec || !listEl || !currentUser?.is_admin) return;
 
+    if (countEl) countEl.textContent = String(pendingTransfers.length);
+    const navCount = $("#navApprovalCount");
+    if (navCount) navCount.textContent = String(pendingTransfers.length);
     if (!pendingTransfers.length) {
-        sec.style.display = "none";
+        listEl.innerHTML = `<p class="section-note">No pending transfer requests.</p>`;
         return;
     }
-
-    sec.style.display = "";
-    if (countEl) countEl.textContent = String(pendingTransfers.length);
 
     const empName = (id) => {
         if (!id) return "Unspecified";
@@ -1071,7 +1180,9 @@ function getFilteredSortedTickets() {
     const ageingFilter = $("#ageingFilter")?.value || "all";
 
     let sourceList;
-    if (calMode === "calendar") {
+    if (adminTicketView || fullQueueMode) {
+        sourceList = allTickets;
+    } else if (calMode === "calendar") {
         // Historical date/week/month view overrides default smart queue visibility.
         sourceList = calHistoryTickets;
     } else if (
@@ -1772,6 +1883,29 @@ $("#toggleTransfersBtn")?.addEventListener("click", () => {
     btn.textContent = hidden ? "Hide" : "Show";
 });
 
+$("#manageExclusionsBtn")?.addEventListener("click", async () => {
+    $("#exclusionModal").style.display = "flex";
+    $("#exclusionModalStatus").textContent = "";
+    await loadAssignmentExclusions();
+    await searchExclusionEmployees($("#exclusionSearch")?.value || "");
+});
+$("#closeExclusionsBtn")?.addEventListener("click", () => { $("#exclusionModal").style.display = "none"; });
+$("#exclusionModal")?.addEventListener("click", (event) => {
+    if (event.target.id === "exclusionModal") event.currentTarget.style.display = "none";
+});
+let exclusionSearchTimer = null;
+$("#exclusionSearch")?.addEventListener("input", (event) => {
+    clearTimeout(exclusionSearchTimer);
+    exclusionSearchTimer = setTimeout(() => searchExclusionEmployees(event.target.value), 180);
+});
+$("#clearEmployeeFilterBtn")?.addEventListener("click", () => {
+    const sel = $("#employeeFilter");
+    if (sel) sel.value = "all";
+    renderWorkloadTable(dashboardData || {});
+    renderEmployeeFilterNotice();
+    renderTickets();
+});
+
 $$(".quick-filters .chip").forEach(btn => {
     btn.addEventListener("click", () => {
         $$(".quick-filters .chip").forEach(c => c.classList.remove("active"));
@@ -1786,6 +1920,7 @@ $$(".quick-filters .chip").forEach(btn => {
     if (!el) return;
     el.addEventListener(sel === "#search" ? "input" : "change", () => {
         if (sel === "#employeeFilter" && dashboardData) renderWorkloadTable(dashboardData);
+        if (sel === "#employeeFilter") renderEmployeeFilterNotice();
         renderTickets();
     });
 });
@@ -1830,6 +1965,7 @@ $("#resetFiltersBtn")?.addEventListener("click", () => {
     if ($("#sortSelect")) $("#sortSelect").value = "priority";
     sortState = { key: "priority", dir: "asc" };
     if (dashboardData) renderWorkloadTable(dashboardData);
+    renderEmployeeFilterNotice();
     renderTickets();
 });
 
@@ -1841,7 +1977,11 @@ document.addEventListener("keydown", (e) => {
 
 // Workspace & Dedicated Calendar Navigation (Event Delegation)
 $("#navQueueBtn")?.addEventListener("click", () => switchWorkspace("queue"));
+$("#navTicketQueueBtn")?.addEventListener("click", () => switchWorkspace("ticket-queue"));
 $("#navCalendarBtn")?.addEventListener("click", () => switchWorkspace("calendar"));
+$("#navAssigneesBtn")?.addEventListener("click", () => switchWorkspace("admin-assignees"));
+$("#navAdminTicketsBtn")?.addEventListener("click", () => switchWorkspace("admin-tickets"));
+$("#navApprovalsBtn")?.addEventListener("click", () => switchWorkspace("admin-approvals"));
 $("#calReturnQueueBtn")?.addEventListener("click", () => switchWorkspace("queue"));
 
 $("#calPagePrevBtn")?.addEventListener("click", () => {

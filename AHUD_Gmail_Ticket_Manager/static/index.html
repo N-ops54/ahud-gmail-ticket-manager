@@ -134,19 +134,25 @@
                     </div>
                     <nav class="sidebar-nav">
                         <button id="navQueueBtn" class="sidebar-nav-btn active" type="button" aria-current="page">
-                            <span>Ticket Queue</span>
+                            <span>Smart Queue</span>
                             <span class="nav-pill" id="navQueueCount">—</span>
                         </button>
+                        <button id="navTicketQueueBtn" class="sidebar-nav-btn" type="button"><span>Ticket Queue</span></button>
                         <button id="navCalendarBtn" class="sidebar-nav-btn" type="button">
                             <span>Calendar</span>
                             <span class="nav-pill">Full view ↗</span>
                         </button>
+                        <div id="adminNavTabs" class="admin-nav-tabs" style="display:none;">
+                            <div class="cardhead">ADMIN WORKSPACE</div>
+                            <button id="navAssigneesBtn" class="sidebar-nav-btn" type="button"><span>Assignees View</span></button>
+                            <button id="navAdminTicketsBtn" class="sidebar-nav-btn" type="button"><span>Ticket View</span></button>
+                            <button id="navApprovalsBtn" class="sidebar-nav-btn" type="button"><span>Pending Approvals</span><span id="navApprovalCount" class="nav-pill">0</span></button>
+                        </div>
                     </nav>
-                    <p class="section-note">Open the full-page Calendar workspace for Month, Week, and Day ticket history without triggering Gmail sync.</p>
                 </div>
 
                 <!-- Resolution Policy & SLA Rules -->
-                <div class="overview-section">
+                <div class="overview-section" style="display:none;">
                     <div class="cardhead">Resolution &amp; SLA <span>RULE ENGINE</span></div>
                     <div class="policy-row">
                         <strong class="policy-num">2 <small>modes</small></strong>
@@ -165,20 +171,20 @@
                 </div>
 
                 <!-- Assignment Logic -->
-                <div class="overview-section overview-peach">
+                <div class="overview-section overview-peach" style="display:none;">
                     <div class="micro">● ASSIGNMENT LOGIC</div>
                     <h3>Right ticket. Right owner.</h3>
                     <p>Round robin by category, with admin override and audited transfer requests.</p>
                 </div>
 
                 <!-- Category Mix -->
-                <div class="overview-section">
+                <div class="overview-section" style="display:none;">
                     <div class="cardhead">Category mix <span>INCOMING</span></div>
                     <div id="categories" class="categorylist"></div>
                 </div>
 
                 <!-- Latest Activity -->
-                <div class="overview-section">
+                <div class="overview-section" style="display:none;">
                     <div class="cardhead">Latest activity <span>TICKETS</span></div>
                     <div id="latest"></div>
                 </div>
@@ -222,6 +228,9 @@
                             </table>
                         </div>
                     </div>
+                    <div class="exclusion-toolbar"><h3>Automatic assignment exclusions</h3><button id="manageExclusionsBtn" class="mini" type="button">Manage Assignment Exclusions</button></div>
+                    <p id="exclusionStatus" class="section-note" role="status" aria-live="polite"></p>
+                    <div id="exclusionList" class="exclusion-list"></div>
                 </section>
 
                 <!-- Admin-only Pending Transfers Bar -->
@@ -238,7 +247,7 @@
                 </section>
 
                 <!-- Ticket Queue Card -->
-                <section class="tickets card" aria-label="Ticket Queue">
+                <section id="ticketQueueSection" class="tickets card" aria-label="Ticket Queue">
                     <div class="tickethead">
                         <div>
                             <span class="eyebrow" id="queueEyebrow">WORKSPACE</span>
@@ -248,6 +257,10 @@
                             <span id="lastRefreshed" class="muted-inline">Updated —</span>
                             <button id="resetFiltersBtn" class="mini ghost-btn" type="button">Reset filters</button>
                         </div>
+                    </div>
+                    <div id="employeeFilterNotice" class="employee-filter-notice" style="display:none;">
+                        <span id="activeEmployeeFilterText"></span>
+                        <button id="clearEmployeeFilterBtn" class="mini ghost-btn" type="button">Clear Employee Filter</button>
                     </div>
 
                     <!-- Calendar / Smart Queue Status & Navigation Bar -->
@@ -394,6 +407,16 @@
                 </aside>
             </div>
         </section>
+
+        <div id="exclusionModal" class="modal-backdrop" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="exclusionModalTitle">
+            <section class="card exclusion-modal">
+                <div class="workload-head"><div><span class="eyebrow">ADMIN SETTINGS</span><h2 id="exclusionModalTitle">Manage Assignment Exclusions</h2></div><button id="closeExclusionsBtn" class="mini ghost-btn" type="button">Close</button></div>
+                <label for="exclusionSearch">Search active employees by name or ID</label>
+                <input id="exclusionSearch" type="search" autocomplete="off" placeholder="Employee name or ID">
+                <div id="exclusionSearchResults" class="exclusion-list"></div>
+                <p id="exclusionModalStatus" class="section-note" role="status" aria-live="polite"></p>
+            </section>
+        </div>
 
         <footer>
             AHUD TICKET MANAGER

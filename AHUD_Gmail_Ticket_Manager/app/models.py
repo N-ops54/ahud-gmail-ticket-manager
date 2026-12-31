@@ -61,6 +61,14 @@ class AssignmentCursor(Base):
     category_key: Mapped[str] = mapped_column(String(80), primary_key=True)
     last_employee_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
 
+
+class AssignmentExclusion(Base):
+    """AHUD employee ID excluded from automatic assignment (no employee master data)."""
+    __tablename__ = "assignment_exclusions"
+    employee_id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    excluded_by: Mapped[str] = mapped_column(String(80))
+    excluded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
 class TransferRequest(Base):
     __tablename__ = "transfer_requests"
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

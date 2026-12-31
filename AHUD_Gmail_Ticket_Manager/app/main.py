@@ -27,11 +27,11 @@ from sqlalchemy import select, desc, func, text
 
 from .database import Base, SessionLocal, engine, get_db
 from .settings import settings
-from .models import Ticket, Employee, TransferRequest, AuditLog, GmailSyncJob
+from .models import Ticket, Employee, TransferRequest, AuditLog, GmailSyncJob, AssignmentExclusion
 from .schemas import StatusUpdate, AssignRequest, TransferCreate, TransferDecision
 from .gmail_service import fetch_messages
 from .service import ingest_gmail_messages, seed_employees, sync_employees_from_ahud_prod, reassign_stale_tickets_to_ahud_prod
-from .assignment import DEMO_EMPLOYEE_IDS, random_assign_ahud, is_admin_employee
+from .assignment import DEMO_EMPLOYEE_IDS, random_assign_ahud, is_admin_employee, _lock_assignment_exclusions
 from .cache import app_cache, make_user_scope_key
 from .ahud_auth import AhudUser, get_current_ahud_user, require_ahud_admin
 
@@ -70,6 +70,7 @@ with engine.begin() as _conn:
     _conn.execute(text("CREATE INDEX IF NOT EXISTS ix_ticket_resolved_at ON email_tickets (resolved_at DESC) WHERE resolved_at IS NOT NULL;"))
     _conn.execute(text("CREATE INDEX IF NOT EXISTS ix_ticket_assignee_received ON email_tickets (assignee_id, received_at DESC);"))
     _conn.execute(text("CREATE INDEX IF NOT EXISTS ix_employees_active ON employees (active, display_name);"))
+    _conn.execute(text("CREATE TABLE IF NOT EXISTS assignment_exclusions (employee_id VARCHAR(80) PRIMARY KEY, excluded_by VARCHAR(80) NOT NULL, excluded_at TIMESTAMPTZ NOT NULL DEFAULT NOW());"))
     _conn.execute(text("CREATE INDEX IF NOT EXISTS ix_transfer_ticket_uuid ON transfer_requests (ticket_uuid);"))
     _conn.execute(text("CREATE INDEX IF NOT EXISTS ix_transfer_status_created ON transfer_requests (status, created_at DESC);"))
     _conn.execute(text("ALTER TABLE gmail_sync_jobs ADD COLUMN IF NOT EXISTS messages_scanned INTEGER NOT NULL DEFAULT 0;"))
@@ -655,7 +656,7 @@ def _parse_month_bounds(month_str: str | None) -> tuple[str, datetime, datetime]
 
     last_day = py_calendar.monthrange(year, month)[1]
     start_local = datetime(year, month, 1, 0, 0, 0, tzinfo=APP_TZ)
-    end_local = datetime(year, month, last_day, 23, 59, 59, 999999, tzinfo=APP_TZ)
+    end_local = datetime(year, month, last_day, tzinfo=APP_TZ) + timedelta(days=1)
     return f"{year:04d}-{month:02d}", start_local.astimezone(timezone.utc), end_local.astimezone(timezone.utc)
 
 
@@ -675,7 +676,7 @@ def _parse_date_utc_bounds(date_str: str, end_date_str: str | None = None) -> tu
         d_end = d_start
 
     start_local = datetime.combine(d_start, dt_time.min, tzinfo=APP_TZ)
-    end_local = datetime.combine(d_end, dt_time.max, tzinfo=APP_TZ)
+    end_local = datetime.combine(d_end + timedelta(days=1), dt_time.min, tzinfo=APP_TZ)
     return d_start.isoformat(), d_end.isoformat(), start_local.astimezone(timezone.utc), end_local.astimezone(timezone.utc)
 
 
@@ -692,7 +693,7 @@ def calendar_summary(
         now_utc = datetime.now(timezone.utc)
         stmt = select(Ticket).where(
             Ticket.received_at >= start_utc,
-            Ticket.received_at <= end_utc,
+            Ticket.received_at < end_utc,
         )
         if not current_user.is_admin:
             stmt = stmt.where(Ticket.assignee_id.in_(current_user.assignee_ids))
@@ -758,7 +759,7 @@ def list_tickets_history(
             select(Ticket)
             .where(
                 Ticket.received_at >= start_utc,
-                Ticket.received_at <= end_utc,
+                Ticket.received_at < end_utc,
             )
             .order_by(desc(Ticket.received_at))
         )
@@ -1477,3 +1478,86 @@ def employees(
             "active": e.active,
         })
     return result
+
+
+# --------------------------------------------------
+# ADMIN AUTOMATIC-ASSIGNMENT EXCLUSIONS
+# --------------------------------------------------
+
+@app.get("/api/admin/assignment-exclusions")
+def list_assignment_exclusions(
+    db: Session = Depends(get_db),
+    _admin: AhudUser = Depends(require_ahud_admin),
+):
+    rows = db.scalars(select(AssignmentExclusion).order_by(AssignmentExclusion.employee_id)).all()
+    employee_ids = [row.employee_id for row in rows]
+    employees_by_id = {
+        emp.employee_id: emp
+        for emp in db.scalars(select(Employee).where(Employee.employee_id.in_(employee_ids))).all()
+    } if employee_ids else {}
+    return [
+        {
+            "employee_id": row.employee_id,
+            "display_name": employees_by_id[row.employee_id].display_name if row.employee_id in employees_by_id else row.employee_id,
+            "excluded_by": row.excluded_by,
+            "excluded_at": row.excluded_at.isoformat() if row.excluded_at else None,
+        }
+        for row in rows
+    ]
+
+
+@app.get("/api/admin/assignment-exclusions/employees")
+def search_exclusion_employees(
+    q: str = Query(default="", max_length=180),
+    db: Session = Depends(get_db),
+    _admin: AhudUser = Depends(require_ahud_admin),
+):
+    stmt = select(Employee).where(Employee.active == True).order_by(Employee.display_name)  # noqa: E712
+    if q.strip():
+        term = f"%{q.strip()}%"
+        stmt = stmt.where(Employee.display_name.ilike(term) | Employee.employee_id.ilike(term))
+    rows = db.scalars(stmt).all()
+    return [
+        {"employee_id": emp.employee_id, "display_name": emp.display_name, "role": emp.role}
+        for emp in rows
+        if emp.employee_id not in DEMO_EMPLOYEE_IDS
+    ]
+
+
+@app.post("/api/admin/assignment-exclusions/{employee_id}", status_code=201)
+def add_assignment_exclusion(
+    employee_id: str,
+    db: Session = Depends(get_db),
+    current_admin: AhudUser = Depends(require_ahud_admin),
+):
+    _lock_assignment_exclusions(db)
+    emp = db.get(Employee, employee_id)
+    if not emp or not emp.active or employee_id in DEMO_EMPLOYEE_IDS:
+        db.rollback()
+        raise HTTPException(status_code=404, detail="Active AHUD employee not found.")
+    existing = db.get(AssignmentExclusion, employee_id)
+    if existing:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Employee is already excluded from automatic assignment.")
+    exclusion = AssignmentExclusion(employee_id=employee_id, excluded_by=current_admin.username)
+    db.add(exclusion)
+    db.commit()
+    app_cache.invalidate_all("assignment_exclusion_added")
+    return {"employee_id": employee_id, "display_name": emp.display_name, "message": "Employee excluded from future automatic assignments."}
+
+
+@app.delete("/api/admin/assignment-exclusions/{employee_id}")
+def remove_assignment_exclusion(
+    employee_id: str,
+    db: Session = Depends(get_db),
+    _admin: AhudUser = Depends(require_ahud_admin),
+):
+    _lock_assignment_exclusions(db)
+    exclusion = db.get(AssignmentExclusion, employee_id)
+    if not exclusion:
+        db.rollback()
+        raise HTTPException(status_code=404, detail="Assignment exclusion not found.")
+    db.delete(exclusion)
+    db.commit()
+    app_cache.invalidate_all("assignment_exclusion_removed")
+    return {"employee_id": employee_id, "message": "Employee is eligible for future automatic assignments."}
