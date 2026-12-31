@@ -59,134 +59,26 @@
         </section>
 
         <section id="workspace" class="workspace-layout" style="display:none;">
-            <!-- LEFT: ONE CONSOLIDATED OPERATIONS OVERVIEW CARD -->
-            <aside class="card overview-card" aria-label="Operations Overview">
-                <div class="overview-hero">
-                    <div class="micro">● EMAIL OPERATIONS · LIVE QUEUE</div>
-                    <h2>Operations<br><span>Overview</span></h2>
-                    <p>Fresh conversations become tickets. Replies stay attached to their original thread.</p>
+            <!-- LEFT: WORKSPACE NAVIGATION -->
+            <aside class="card workspace-sidebar" aria-label="Workspace navigation">
+                <div id="adminNavTabs" class="admin-nav-tabs" style="display:none;">
+                    <div class="cardhead">ADMIN WORKSPACE</div>
+                    <button id="navAssigneesBtn" class="sidebar-nav-btn" type="button"><span>Assignees View</span></button>
+                    <button id="navAdminTicketsBtn" class="sidebar-nav-btn" type="button"><span>Ticket View</span></button>
+                    <button id="navApprovalsBtn" class="sidebar-nav-btn" type="button"><span>Pending Approvals</span><span id="navApprovalCount" class="nav-pill">0</span></button>
                 </div>
-
-                <!-- Primary KPI Strip -->
-                <div class="overview-section">
-                    <div class="cardhead">Queue summary <span id="scopeBadge">—</span></div>
-                    <div class="kpi-grid">
-                        <div class="kpi-box kpi-open">
-                            <span class="kpi-label">Open tickets</span>
-                            <strong id="openCount">—</strong>
-                            <small>Needs attention</small>
-                        </div>
-                        <div class="kpi-box kpi-overdue">
-                            <span class="kpi-label">Overdue SLA</span>
-                            <strong id="overdueCount">—</strong>
-                            <small id="srOverdueNote">0 Summary/Revoke</small>
-                        </div>
-                        <div class="kpi-box">
-                            <span class="kpi-label">Ageing</span>
-                            <strong id="ageingCount">—</strong>
-                            <small>Near threshold</small>
-                        </div>
-                        <div class="kpi-box">
-                            <span class="kpi-label">Resolved</span>
-                            <strong id="resolvedCount">—</strong>
-                            <small id="rateLabel">0% rate</small>
-                        </div>
-                    </div>
-
-                    <div class="pipeline-compact">
-                        <div class="cardhead subhead">Ticket pipeline <span id="totalLabel">— total</span></div>
-                        <div class="bar" aria-label="Open vs resolved ratio">
-                            <i id="openBar" title="Open tickets"></i>
-                            <i id="resolvedBar" title="Resolved tickets"></i>
-                        </div>
-                        <div class="stats">
-                            <div><b id="totalCount">—</b><small>Total</small></div>
-                            <div><b id="avgTatValue">—</b><small>Avg TAT</small></div>
-                            <div><b id="rate">—%</b><small>Rate</small></div>
-                        </div>
-                    </div>
-
-                    <div class="mini-metrics">
-                        <div class="mini-metric-row">
-                            <span>Within SLA (open)</span>
-                            <b id="withinSlaCount">—</b>
-                        </div>
-                        <div class="mini-metric-row" id="unassignedMetricRow">
-                            <span>Unassigned (open)</span>
-                            <b id="unassignedCount">—</b>
-                        </div>
-                        <div class="mini-metric-row" id="infoMetricRow">
-                            <span>Information (excluded)</span>
-                            <b id="infoCount">—</b>
-                        </div>
-                        <div class="mini-metric-row">
-                            <span>Oldest open ticket</span>
-                            <b id="oldestOpenValue">—</b>
-                        </div>
-                    </div>
-                </div>
-
-                <!-- Primary Workspace Navigation (replaces mini sidebar calendar) -->
-                <div class="overview-section" id="workspaceNavSection" aria-label="Workspace navigation">
-                    <div class="cardhead">
-                        <span>Navigation</span>
-                        <span>VIEWS</span>
-                    </div>
+                <div id="workspaceNavSection" class="workspace-nav-section" aria-label="Navigation">
+                    <div class="cardhead"><span>Navigation</span><span>VIEWS</span></div>
                     <nav class="sidebar-nav">
                         <button id="navQueueBtn" class="sidebar-nav-btn active" type="button" aria-current="page">
                             <span>Smart Queue</span>
-                            <span class="nav-pill" id="navQueueCount">—</span>
+                            <span class="nav-pill" id="navQueueCount">&mdash;</span>
                         </button>
-                        <button id="navTicketQueueBtn" class="sidebar-nav-btn" type="button"><span>Ticket Queue</span></button>
                         <button id="navCalendarBtn" class="sidebar-nav-btn" type="button">
                             <span>Calendar</span>
-                            <span class="nav-pill">Full view ↗</span>
+                            <span class="nav-pill">Full view &#8599;</span>
                         </button>
-                        <div id="adminNavTabs" class="admin-nav-tabs" style="display:none;">
-                            <div class="cardhead">ADMIN WORKSPACE</div>
-                            <button id="navAssigneesBtn" class="sidebar-nav-btn" type="button"><span>Assignees View</span></button>
-                            <button id="navAdminTicketsBtn" class="sidebar-nav-btn" type="button"><span>Ticket View</span></button>
-                            <button id="navApprovalsBtn" class="sidebar-nav-btn" type="button"><span>Pending Approvals</span><span id="navApprovalCount" class="nav-pill">0</span></button>
-                        </div>
                     </nav>
-                </div>
-
-                <!-- Resolution Policy & SLA Rules -->
-                <div class="overview-section" style="display:none;">
-                    <div class="cardhead">Resolution &amp; SLA <span>RULE ENGINE</span></div>
-                    <div class="policy-row">
-                        <strong class="policy-num">2 <small>modes</small></strong>
-                        <div class="policy-legend">
-                            <div><span class="dot lime"></span> Reply-based auto close</div>
-                            <div><span class="dot dark"></span> Manual close by employee</div>
-                        </div>
-                    </div>
-                    <div class="sla-rules-box">
-                        <div><b>Summary / Revoke:</b> &gt; 2h threshold</div>
-                        <div><b>Other actionable:</b> &gt; 5h threshold</div>
-                        <div><b>Information:</b> excluded from SLA</div>
-                    </div>
-                    <small class="section-note">Only approved categories auto-resolve. TAT always runs from original
-                        received timestamp.</small>
-                </div>
-
-                <!-- Assignment Logic -->
-                <div class="overview-section overview-peach" style="display:none;">
-                    <div class="micro">● ASSIGNMENT LOGIC</div>
-                    <h3>Right ticket. Right owner.</h3>
-                    <p>Round robin by category, with admin override and audited transfer requests.</p>
-                </div>
-
-                <!-- Category Mix -->
-                <div class="overview-section" style="display:none;">
-                    <div class="cardhead">Category mix <span>INCOMING</span></div>
-                    <div id="categories" class="categorylist"></div>
-                </div>
-
-                <!-- Latest Activity -->
-                <div class="overview-section" style="display:none;">
-                    <div class="cardhead">Latest activity <span>TICKETS</span></div>
-                    <div id="latest"></div>
                 </div>
             </aside>
 

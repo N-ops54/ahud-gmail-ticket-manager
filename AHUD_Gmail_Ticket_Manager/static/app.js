@@ -979,6 +979,9 @@ function populateEmployeeFilter() {
 // --------------------------------------------------
 
 function renderOverview(d) {
+    // The Operations Overview panel was removed from the workspace UI.
+    // Keep this callback harmless for existing overview payloads.
+    if (!$("#openCount")) return;
     $("#openCount").textContent = d.open;
     $("#totalCount").textContent = d.total;
     $("#resolvedCount").textContent = d.resolved;
