@@ -80,6 +80,63 @@
                         </button>
                     </nav>
                 </div>
+                <section class="overview-section queue-summary-section" aria-label="Queue Summary">
+                    <div class="cardhead">Queue summary <span id="scopeBadge">—</span></div>
+                    <div class="kpi-grid">
+                        <div class="kpi-box kpi-open">
+                            <span class="kpi-label">Open tickets</span>
+                            <strong id="openCount">—</strong>
+                            <small>Needs attention</small>
+                        </div>
+                        <div class="kpi-box kpi-overdue">
+                            <span class="kpi-label">Overdue SLA</span>
+                            <strong id="overdueCount">—</strong>
+                            <small id="srOverdueNote">0 Summary/Revoke</small>
+                        </div>
+                        <div class="kpi-box">
+                            <span class="kpi-label">Ageing</span>
+                            <strong id="ageingCount">—</strong>
+                            <small>Near threshold</small>
+                        </div>
+                        <div class="kpi-box">
+                            <span class="kpi-label">Resolved</span>
+                            <strong id="resolvedCount">—</strong>
+                            <small id="rateLabel">0% rate</small>
+                        </div>
+                    </div>
+
+                    <div class="pipeline-compact">
+                        <div class="cardhead subhead">Ticket pipeline <span id="totalLabel">— total</span></div>
+                        <div class="bar" aria-label="Open vs resolved ratio">
+                            <i id="openBar" title="Open tickets"></i>
+                            <i id="resolvedBar" title="Resolved tickets"></i>
+                        </div>
+                        <div class="stats">
+                            <div><b id="totalCount">—</b><small>Total</small></div>
+                            <div><b id="avgTatValue">—</b><small>Avg TAT</small></div>
+                            <div><b id="rate">—%</b><small>Rate</small></div>
+                        </div>
+                    </div>
+
+                    <div class="mini-metrics">
+                        <div class="mini-metric-row">
+                            <span>Within SLA (open)</span>
+                            <b id="withinSlaCount">—</b>
+                        </div>
+                        <div class="mini-metric-row" id="unassignedMetricRow">
+                            <span>Unassigned (open)</span>
+                            <b id="unassignedCount">—</b>
+                        </div>
+                        <div class="mini-metric-row" id="infoMetricRow">
+                            <span>Information (excluded)</span>
+                            <b id="infoCount">—</b>
+                        </div>
+                        <div class="mini-metric-row">
+                            <span>Oldest open ticket</span>
+                            <b id="oldestOpenValue">—</b>
+                        </div>
+                    </div>
+                </section>
             </aside>
 
             <!-- RIGHT: WORKLOAD (ADMIN) + DENSE SORTABLE TICKET QUEUE -->

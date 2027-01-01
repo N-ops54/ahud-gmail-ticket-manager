@@ -1008,19 +1008,25 @@ function renderOverview(d) {
     $("#openBar").style.width = ((d.open / total) * 100) + "%";
     $("#resolvedBar").style.width = ((d.resolved / total) * 100) + "%";
 
-    $("#categories").innerHTML = (d.categories || []).map(c =>
-        `<div class="catrow">
-            <span>${esc(c.name)}</span>
-            <b>${c.count}</b>
-        </div>`
-    ).join("") || `<small class="section-note">No categories yet.</small>`;
+    const categoriesEl = $("#categories");
+    if (categoriesEl) {
+        categoriesEl.innerHTML = (d.categories || []).map(c =>
+            `<div class="catrow">
+                <span>${esc(c.name)}</span>
+                <b>${c.count}</b>
+            </div>`
+        ).join("") || `<small class="section-note">No categories yet.</small>`;
+    }
 
-    $("#latest").innerHTML = (d.latest || []).slice(0, 4).map(t =>
-        `<div class="activityitem" onclick="openTicketDrawer('${esc(t.ticket_uuid)}')">
-            ${esc(t.subject)}
-            <small>${esc(t.category_name)} · ${esc(t.status === "informational" ? "Information" : t.status)}</small>
-        </div>`
-    ).join("") || `<small class="section-note">No recent activity.</small>`;
+    const latestEl = $("#latest");
+    if (latestEl) {
+        latestEl.innerHTML = (d.latest || []).slice(0, 4).map(t =>
+            `<div class="activityitem" onclick="openTicketDrawer('${esc(t.ticket_uuid)}')">
+                ${esc(t.subject)}
+                <small>${esc(t.category_name)} · ${esc(t.status === "informational" ? "Information" : t.status)}</small>
+            </div>`
+        ).join("") || `<small class="section-note">No recent activity.</small>`;
+    }
 }
 
 // --------------------------------------------------
