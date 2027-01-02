@@ -25,6 +25,7 @@ let serverOffsetMs = 0;
 let activeQuickFilter = "all";
 let sortState = { key: "priority", dir: "asc" };
 let activeDrawerTicketId = null;
+let activeDrawerTicketData = null;
 let autoRefreshTimer = null;
 let liveTickTimer = null;
 
@@ -1418,6 +1419,7 @@ function renderTickets() {
 
 window.openTicketDrawer = async (ticketUuid) => {
     activeDrawerTicketId = ticketUuid;
+    activeDrawerTicketData = null;
     const drawer = $("#ticketDrawer");
     const backdrop = $("#drawerBackdrop");
     if (drawer) drawer.style.display = "flex";
@@ -1428,7 +1430,7 @@ window.openTicketDrawer = async (ticketUuid) => {
 
     try {
         const fresh = await api(`api/tickets/${ticketUuid}`);
-        renderDrawerContent(fresh);
+        if (activeDrawerTicketId === ticketUuid) renderDrawerContent(fresh);
     } catch (e) {
         if (!cached) {
             $("#drawerBody").innerHTML = `<div class="drawer-card">Failed to load ticket: ${esc(e.message)}</div>`;
@@ -1438,11 +1440,22 @@ window.openTicketDrawer = async (ticketUuid) => {
 
 function closeTicketDrawer() {
     activeDrawerTicketId = null;
+    activeDrawerTicketData = null;
     if ($("#ticketDrawer")) $("#ticketDrawer").style.display = "none";
     if ($("#drawerBackdrop")) $("#drawerBackdrop").style.display = "none";
 }
 
 function renderDrawerContent(t) {
+    if (activeDrawerTicketId && activeDrawerTicketId === t.ticket_uuid) {
+        activeDrawerTicketData = {
+            ...(activeDrawerTicketData || {}),
+            ...t,
+            email_data: t.email_data ?? activeDrawerTicketData?.email_data,
+            email_summary: t.email_summary ?? activeDrawerTicketData?.email_summary ?? null,
+            summary_status: t.summary_status ?? activeDrawerTicketData?.summary_status ?? "pending",
+        };
+        t = activeDrawerTicketData;
+    }
     const tat = computeClientTat(t);
     const informational = t.status === "informational";
     const emailData = t.email_data || {};
@@ -1524,6 +1537,19 @@ function renderDrawerContent(t) {
         </div>` : ""}
 
         <div class="drawer-card">
+            <h4>AI EMAIL SUMMARY</h4>
+            <div class="email-body-box">${esc(t.email_summary || ({
+                pending: "Generating email summary...",
+                generating: "Generating email summary...",
+                failed: "Summary unavailable. Please retry later.",
+                not_configured: "AI summarization is not configured.",
+                missing_content: "Email content unavailable for summarization."
+            }[t.summary_status] || "Summary unavailable. Please retry later."))}</div>
+            ${currentUser?.is_admin && t.summary_status === "generated" ? `<button class="mini" type="button" style="margin-top:8px;" onclick="retryTicketSummary('${esc(t.ticket_uuid)}')">Regenerate summary</button>` : ""}
+            ${currentUser?.is_admin && ["failed", "not_configured", "missing_content"].includes(t.summary_status) ? `<button class="mini" type="button" style="margin-top:8px;" onclick="retryTicketSummary('${esc(t.ticket_uuid)}')">Retry summary</button>` : ""}
+        </div>
+
+        <div class="drawer-card">
             <h4>Original Message</h4>
             <div class="email-body-box">${esc(bodyText)}</div>
         </div>
@@ -1546,6 +1572,15 @@ function renderDrawerContent(t) {
         </div>` : ""}
     `;
 }
+
+window.retryTicketSummary = async (ticketUuid) => {
+    try {
+        const updated = await api(`api/tickets/${ticketUuid}/summary`, { method: "POST" });
+        if (activeDrawerTicketId === ticketUuid) renderDrawerContent(updated);
+    } catch (e) {
+        console.error("Failed to request email summary retry:", e?.message || e);
+    }
+};
 
 // --------------------------------------------------
 // EXISTING ACTIONS (PRESERVED)

@@ -28,6 +28,7 @@ from sqlalchemy import select, desc, func, text
 from .database import Base, SessionLocal, engine, get_db
 from .settings import settings
 from .models import Ticket, Employee, TransferRequest, AuditLog, GmailSyncJob, AssignmentExclusion
+from .nim_summary import nim_settings, queue_summary, resume_pending_summaries
 from .schemas import StatusUpdate, AssignRequest, TransferCreate, TransferDecision
 from .gmail_service import fetch_messages
 from .service import ingest_gmail_messages, seed_employees, sync_employees_from_ahud_prod, reassign_stale_tickets_to_ahud_prod
@@ -61,6 +62,11 @@ Base.metadata.create_all(bind=engine)
 with engine.begin() as _conn:
     _conn.execute(text("ALTER TABLE email_tickets ADD COLUMN IF NOT EXISTS resolved_by_email VARCHAR(255);"))
     _conn.execute(text("ALTER TABLE email_tickets ADD COLUMN IF NOT EXISTS resolved_at TIMESTAMPTZ;"))
+    _conn.execute(text("ALTER TABLE email_tickets ADD COLUMN IF NOT EXISTS email_summary TEXT;"))
+    _conn.execute(text("ALTER TABLE email_tickets ADD COLUMN IF NOT EXISTS summary_status VARCHAR(30) NOT NULL DEFAULT 'pending';"))
+    _conn.execute(text("ALTER TABLE email_tickets ADD COLUMN IF NOT EXISTS summary_generated_at TIMESTAMPTZ;"))
+    _conn.execute(text("ALTER TABLE email_tickets ADD COLUMN IF NOT EXISTS summary_model VARCHAR(255);"))
+    _conn.execute(text("ALTER TABLE email_tickets ADD COLUMN IF NOT EXISTS summary_source_hash VARCHAR(64);"))
     _conn.execute(text("ALTER TABLE employees ADD COLUMN IF NOT EXISTS role VARCHAR(40) DEFAULT 'user';"))
     _conn.execute(text("CREATE INDEX IF NOT EXISTS ix_ticket_received_at ON email_tickets (received_at);"))
     _conn.execute(text("CREATE INDEX IF NOT EXISTS ix_ticket_assignee_status_received ON email_tickets (assignee_id, status, received_at);"))
@@ -266,6 +272,10 @@ def ticket_dict(
         "resolved_by_email": t.resolved_by_email,
         "resolved_at": t.resolved_at.isoformat() if t.resolved_at else None,
         "auto_resolution_reason": t.auto_resolution_reason,
+        "email_summary": t.email_summary,
+        "summary_status": t.summary_status or "pending",
+        "summary_generated_at": t.summary_generated_at.isoformat() if t.summary_generated_at else None,
+        "summary_model": t.summary_model,
         **tat,
     }
     if include_email_data:
@@ -282,6 +292,7 @@ def startup():
     with next(get_db()) as db:
         seed_employees(db, settings.dev_employees)
         reassign_stale_tickets_to_ahud_prod(db)
+    resume_pending_summaries()
 
 
 # --------------------------------------------------
@@ -882,6 +893,28 @@ def get_ticket(
     return ticket_dict(t, db)
 
 
+@app.post("/api/tickets/{ticket_uuid}/summary")
+def retry_ticket_summary(
+    ticket_uuid: UUID,
+    db: Session = Depends(get_db),
+    _admin: AhudUser = Depends(require_ahud_admin),
+):
+    """Admin-only retry or explicit regeneration of a ticket's persisted email summary."""
+    ticket = db.get(Ticket, ticket_uuid)
+    if ticket is None:
+        raise HTTPException(status_code=404, detail="Ticket not found")
+    if not (ticket.email_data or {}).get("body") and not (ticket.email_data or {}).get("snippet"):
+        ticket.summary_status = "missing_content"
+        db.commit()
+        return ticket_dict(ticket, db)
+    if not nim_settings.api_key.strip():
+        ticket.summary_status = "not_configured"
+        db.commit()
+        return ticket_dict(ticket, db)
+    queue_summary(ticket_uuid, regenerate=True)
+    return ticket_dict(ticket, db)
+
+
 # --------------------------------------------------
 # GMAIL BACKGROUND SYNCHRONIZATION
 # --------------------------------------------------
@@ -997,8 +1030,14 @@ def run_gmail_sync_job(job_id: UUID) -> None:
         ingest_db = SessionLocal()
         try:
             result = ingest_gmail_messages(ingest_db, messages)
+            summary_ids = ingest_db.scalars(
+                select(Ticket.ticket_uuid).where(Ticket.summary_status == "pending")
+            ).all()
         finally:
             ingest_db.close()
+
+        for ticket_uuid in summary_ids:
+            queue_summary(ticket_uuid)
 
         app_cache.invalidate_all("gmail_sync_completed")
 
